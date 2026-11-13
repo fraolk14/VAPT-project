@@ -32,6 +32,8 @@ class PublicApiKey(Base):
     key_hash = Column(String, nullable=False)
     role_scope = Column(String, nullable=False, default="analyst")
     enabled = Column(Boolean, nullable=False, default=True)
+    # The key authenticates as this user, with its role capped at `role_scope`.
+    owner_user_id = Column(String, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
     last_used_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
