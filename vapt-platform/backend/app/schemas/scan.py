@@ -64,6 +64,10 @@ class ScanCreate(BaseModel):
 class NetworkScanRequest(BaseModel):
     target: str
     label: Optional[str] = None
+    # Run on scanner nodes with this label (e.g. a branch-office node); empty = any node.
+    node_label: Optional[str] = None
+    # Stored credentials for authenticated (credentialed) scanning.
+    credential_ids: list[str] = Field(default_factory=list)
 
     @field_validator("target")
     @classmethod
@@ -76,6 +80,9 @@ class WebScanRequest(BaseModel):
     label: Optional[str] = None
     # auto: fast for internal hosts, balanced for public sites; or polite / balanced / fast.
     pace: str = "auto"
+    node_label: Optional[str] = None
+    # Stored web login profile for authenticated scanning.
+    auth_profile_id: Optional[str] = None
 
     @field_validator("pace")
     @classmethod

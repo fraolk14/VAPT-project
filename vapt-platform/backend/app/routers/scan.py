@@ -20,11 +20,19 @@ from app.services.orchestrator import (
     resume_scan,
     run_mock_scan,
 )
-from app.services.security import enforce_roles, get_current_user
-
-from app.services.security import require_analyst
+from app.services.scope import assert_scan_allowed, scope_metadata
+from app.services.security import enforce_roles, get_current_user, require_analyst
 
 router = APIRouter(prefix="/scans", tags=["Scans"])
+
+
+def _audit_launch(db: Session, scan: Scan, user: User) -> None:
+    """Who launched what, against which target, under which authorization."""
+    meta = scan.engine_metadata or {}
+    db.add(AuditLog(actor=user.username, action="scan.create", resource_type="scan", resource_id=str(scan.id),
+                    details={"tool": scan.tool, "target": scan.target, "scan_type": scan.scan_type,
+                             "scope": meta.get("scope"), "user_id": user.id}))
+    db.commit()
 
 
 @router.post("/", response_model=ScanResponse, dependencies=[Depends(require_analyst)])
@@ -43,6 +51,9 @@ def create_scan_record(
             normalized_target = ZAPClient().normalize_target(scan.target)
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+    scope_meta = {}
+    if scan.tool != "mobsf":
+        scope_meta = scope_metadata(assert_scan_allowed(db, normalized_target, actor=current_user.username, tool=scan.tool))
 
     db_scan = Scan(
         scan_name=scan.scan_name,
@@ -51,11 +62,12 @@ def create_scan_record(
         target=normalized_target,
         profile=scan.profile,
         schedule=scan.schedule,
-        engine_metadata=scan.options,
+        engine_metadata={**(scan.options or {}), **scope_meta},
         status="queued",
         triggered_by=current_user.id,
     )
     db_scan = create_scan(db, db_scan)
+    _audit_launch(db, db_scan, current_user)
     if scan.tool == "openvas":
         db_scan.status = "waiting"
         db_scan.progress = "0"
@@ -89,7 +101,9 @@ def create_network_scan(
     payload: NetworkScanRequest,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
+    decision = assert_scan_allowed(db, payload.target, actor=current_user.username, tool="openvas")
     scan = Scan(
         scan_name=payload.label or f"Network Assessment {payload.target}",
         scan_type="network",
@@ -97,13 +111,15 @@ def create_network_scan(
         target=payload.target,
         profile="Full and fast",
         schedule=None,
-        engine_metadata={},
+        engine_metadata={**scope_metadata(decision), **({"node_label": payload.node_label} if payload.node_label else {}),
+                         **({"credential_ids": payload.credential_ids} if payload.credential_ids else {})},
         status="waiting",
         progress="0",
         error_message="Deep network assessment queued. Extended port discovery, service validation, and vulnerability correlation will begin automatically in the background.",
-        triggered_by=None,
+        triggered_by=current_user.id,
     )
     scan = create_scan(db, scan)
+    _audit_launch(db, scan, current_user)
     background_tasks.add_task(enqueue_openvas_scan, str(scan.id))
     return scan
 
@@ -113,11 +129,13 @@ def create_web_scan(
     payload: WebScanRequest,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     try:
         normalized_target = ZAPClient().normalize_target(payload.target)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    decision = assert_scan_allowed(db, normalized_target, actor=current_user.username, tool="zap")
 
     scan = Scan(
         scan_name=payload.label or f"Web Assessment {normalized_target}",
@@ -126,13 +144,16 @@ def create_web_scan(
         target=normalized_target,
         profile="spider-active",
         schedule=None,
-        engine_metadata={"pace": payload.pace},
+        engine_metadata={"pace": payload.pace, **scope_metadata(decision),
+                         **({"node_label": payload.node_label} if payload.node_label else {}),
+                         **({"auth_profile_id": payload.auth_profile_id} if payload.auth_profile_id else {})},
         status="waiting",
         progress="0",
         error_message="Web engine queued. Spidering and active scanning will begin automatically in the background.",
-        triggered_by=None,
+        triggered_by=current_user.id,
     )
     scan = create_scan(db, scan)
+    _audit_launch(db, scan, current_user)
     background_tasks.add_task(enqueue_zap_scan, str(scan.id))
     return scan
 
@@ -146,6 +167,7 @@ async def create_mobile_scan(
     file: UploadFile = File(...),
     label: str | None = Form(default=None),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     filename = file.filename or ""
     lowered = filename.lower()
@@ -172,9 +194,10 @@ async def create_mobile_scan(
         status="waiting",
         progress="0",
         error_message="Mobile engine queued. Static analysis will begin automatically in the background.",
-        triggered_by=None,
+        triggered_by=current_user.id,
     )
     scan = create_scan(db, scan)
+    _audit_launch(db, scan, current_user)
     background_tasks.add_task(enqueue_mobsf_scan, str(scan.id))
     return scan
 
@@ -246,7 +269,7 @@ def pause_scan_record(scan_id: str, db: Session = Depends(get_db), current_user:
     scan = db.get(Scan, scan_id)
     if not scan:
         raise HTTPException(status_code=404, detail="Scan not found")
-    return pause_scan(db, scan)
+    return pause_scan(db, scan, actor=current_user.username)
 
 
 @router.post("/{scan_id}/resume", response_model=ScanResponse, dependencies=[Depends(require_analyst)])
@@ -255,7 +278,10 @@ def resume_scan_record(scan_id: str, db: Session = Depends(get_db), current_user
     scan = db.get(Scan, scan_id)
     if not scan:
         raise HTTPException(status_code=404, detail="Scan not found")
-    return resume_scan(db, scan)
+    if scan.tool != "mobsf":
+        # Scope may have changed (expired, outside the window) while the scan was paused.
+        assert_scan_allowed(db, scan.target, actor=current_user.username, tool=scan.tool)
+    return resume_scan(db, scan, actor=current_user.username)
 
 
 @router.post("/{scan_id}/cancel", dependencies=[Depends(require_analyst)])
@@ -264,11 +290,12 @@ def cancel_scan_record(scan_id: str, db: Session = Depends(get_db), current_user
     scan = db.get(Scan, scan_id)
     if not scan:
         raise HTTPException(status_code=404, detail="Scan not found")
-    cancel_scan(db, scan)
+    cancel_scan(db, scan, actor=current_user.username)
+    # The scan record stays (cancelled, hidden from the list) so the audit trail keeps who ran what
+    # and when; its partial findings are removed as before.
     db.query(Finding).filter(Finding.scan_id == scan.id).delete(synchronize_session=False)
-    db.delete(scan)
     db.commit()
-    return {"message": "Scan cancelled and deleted successfully"}
+    return {"message": "Scan cancelled."}
 
 
 @router.post("/{scan_id}/reprocess", response_model=ScanResponse, dependencies=[Depends(require_analyst)])
@@ -298,6 +325,11 @@ def rescan_record(
     scan = db.get(Scan, scan_id)
     if not scan:
         raise HTTPException(status_code=404, detail="Scan not found")
+    scope_meta = {}
+    if scan.tool != "mobsf":
+        scope_meta = scope_metadata(assert_scan_allowed(db, scan.target, actor=current_user.username, tool=scan.tool))
+    previous = scan.engine_metadata or {}
+    carried = {k: previous[k] for k in ("pace", "node_label", "auth_profile_id", "credential_ids") if previous.get(k)}
 
     new_scan = Scan(
         scan_name=f"{scan.scan_name} (Rescan)" if not (scan.scan_name or "").endswith("(Rescan)") else scan.scan_name,
@@ -306,14 +338,15 @@ def rescan_record(
         target=scan.target,
         profile=scan.profile,
         schedule=scan.schedule,
-        # Keep the speed the original scan was launched with.
-        engine_metadata={"pace": (scan.engine_metadata or {}).get("pace", "auto")} if scan.scan_type == "web" else {},
+        # Keep the speed, scanner node and credentials the original scan was launched with.
+        engine_metadata={**carried, **scope_meta},
         status="waiting",
         progress="0",
         error_message=f"{scan.scan_type.capitalize()} assessment queued. Re-scanning target in the background.",
         triggered_by=current_user.id,
     )
     new_scan = create_scan(db, new_scan)
+    _audit_launch(db, new_scan, current_user)
     if new_scan.tool in {"openvas", "nmap"}:
         background_tasks.add_task(enqueue_openvas_scan, str(new_scan.id))
     elif new_scan.tool == "zap":
@@ -339,107 +372,3 @@ def delete_scan_record(
     db.delete(scan)
     db.commit()
     return {"message": "Scan deleted successfully"}
-
-
-# -------------------------------------------------------------------------
-# ScanJob Engine Endpoints (Network, Web, Mobile)
-# -------------------------------------------------------------------------
-from app.models.scan import ScanJobModel
-from app.schemas.scan import ScanJobCreateSchema, ScanJobResponseSchema
-from app.services.misconfig_scanner import run_scan_job_engine
-
-
-@router.get("/jobs", response_model=list[ScanJobResponseSchema])
-@router.get("/v1/jobs", response_model=list[ScanJobResponseSchema])
-def list_scan_jobs(db: Session = Depends(get_db)):
-    return db.query(ScanJobModel).order_by(ScanJobModel.created_at.desc()).all()
-
-
-@router.post("/jobs", response_model=ScanJobResponseSchema, dependencies=[Depends(require_analyst)])
-@router.post("/v1/jobs", response_model=ScanJobResponseSchema, dependencies=[Depends(require_analyst)])
-def create_scan_job(
-    payload: ScanJobCreateSchema,
-    background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
-):
-    job = ScanJobModel(
-        name=payload.name,
-        engine=payload.engine,
-        target=payload.target,
-        target_type=payload.target_type,
-        status="PENDING",
-        progress=0,
-        scheduled_at=payload.scheduled_at,
-        schedule_interval=payload.schedule_interval,
-        user_id=None,
-    )
-    db.add(job)
-    db.commit()
-    db.refresh(job)
-
-    background_tasks.add_task(run_scan_job_engine, job.id)
-    return job
-
-
-@router.get("/jobs/{job_id}", response_model=ScanJobResponseSchema)
-@router.get("/v1/jobs/{job_id}", response_model=ScanJobResponseSchema)
-def get_scan_job(job_id: int, db: Session = Depends(get_db)):
-    job = db.get(ScanJobModel, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Scan job not found")
-    return job
-
-
-@router.post("/jobs/{job_id}/cancel", response_model=ScanJobResponseSchema, dependencies=[Depends(require_analyst)])
-@router.post("/v1/jobs/{job_id}/cancel", response_model=ScanJobResponseSchema, dependencies=[Depends(require_analyst)])
-def cancel_scan_job(job_id: int, db: Session = Depends(get_db)):
-    job = db.get(ScanJobModel, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Scan job not found")
-    job.status = "CANCELLED"
-    db.commit()
-    db.refresh(job)
-    return job
-
-
-@router.delete("/jobs/{job_id}", dependencies=[Depends(require_analyst)])
-@router.delete("/v1/jobs/{job_id}", dependencies=[Depends(require_analyst)])
-def delete_scan_job(job_id: int, db: Session = Depends(get_db)):
-    job = db.get(ScanJobModel, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Scan job not found")
-    db.delete(job)
-    db.commit()
-    return {"message": "Scan job deleted successfully"}
-
-
-@router.post("/jobs/{job_id}/rescan", response_model=ScanJobResponseSchema, dependencies=[Depends(require_analyst)])
-@router.post("/v1/jobs/{job_id}/rescan", response_model=ScanJobResponseSchema, dependencies=[Depends(require_analyst)])
-def rescan_scan_job(
-    job_id: int,
-    background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
-):
-    job = db.get(ScanJobModel, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Scan job not found")
-
-    new_job = ScanJobModel(
-        name=f"{job.name} (Rescan)" if not job.name.endswith("(Rescan)") else job.name,
-        engine=job.engine,
-        target=job.target,
-        target_type=job.target_type,
-        status="PENDING",
-        progress=0,
-        schedule_interval=job.schedule_interval,
-        asset_id=job.asset_id,
-        user_id=job.user_id,
-    )
-    db.add(new_job)
-    db.commit()
-    db.refresh(new_job)
-
-    background_tasks.add_task(run_scan_job_engine, new_job.id)
-    return new_job
-
-

@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from app.database import Base, SessionLocal, engine, get_db
-from app.models import ai, alert, asset, auth, finding, operations, platform, scan, schedule, tenant, user, vulnerability
+from app.models import ai, alert, asset, auth, finding, operations, platform, scan, schedule, scope, tenant, user, vulnerability
 from app.routers import agent as agent_router
 from app.routers import ai as ai_router
 from app.routers import alerts as alerts_router
@@ -23,6 +23,7 @@ from app.routers import posture as posture_router
 from app.routers import reports as reports_router
 from app.routers import scan as scan_router
 from app.routers import schedule as schedule_router
+from app.routers import scope as scope_router
 from app.routers import shadow_it as shadow_it_router
 from app.routers import software as software_router
 from app.routers import notifications as notifications_router
@@ -94,6 +95,7 @@ for _router in (
     vulnerability_router,
     posture_router,
     schedule_router,
+    scope_router,
     alerts_router,
     platform_router,
     operations_router,

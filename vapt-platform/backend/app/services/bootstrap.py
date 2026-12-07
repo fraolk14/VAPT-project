@@ -397,6 +397,11 @@ def ensure_runtime_schema() -> None:
         "CREATE INDEX IF NOT EXISTS ix_software_allowlist_name ON software_allowlist (name)",
         "CREATE INDEX IF NOT EXISTS ix_vulnerabilities_title ON vulnerabilities (title)",
         "CREATE INDEX IF NOT EXISTS ix_vulnerabilities_severity ON vulnerabilities (severity)",
+        "ALTER TABLE scheduled_scans ADD COLUMN IF NOT EXISTS created_by VARCHAR",
+        "ALTER TABLE scheduled_scans ADD COLUMN IF NOT EXISTS tenant_id VARCHAR NOT NULL DEFAULT 'default'",
+        "ALTER TABLE scheduled_scans ADD COLUMN IF NOT EXISTS last_status VARCHAR",
+        "ALTER TABLE scheduled_scans ADD COLUMN IF NOT EXISTS last_message TEXT",
+        "ALTER TABLE scheduled_scans ADD COLUMN IF NOT EXISTS last_scan_id VARCHAR",
         "UPDATE assets SET asset_name = hostname WHERE (asset_name IS NULL OR asset_name = '') AND hostname IS NOT NULL",
         """
         UPDATE findings f

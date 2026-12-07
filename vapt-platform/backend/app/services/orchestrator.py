@@ -74,10 +74,11 @@ def _set_scan_state(
     db.refresh(scan)
 
 
-def _append_audit_log(db: Session, scan: Scan, action: str, details: dict[str, Any] | None = None) -> None:
+def _append_audit_log(db: Session, scan: Scan, action: str, details: dict[str, Any] | None = None,
+                      actor: str | None = None) -> None:
     db.add(
         AuditLog(
-            actor=scan.triggered_by or "system",
+            actor=actor or scan.triggered_by or "system",
             action=action,
             resource_type="scan",
             resource_id=str(scan.id),
@@ -1347,20 +1348,52 @@ def enqueue_mobsf_scan(scan_id: str) -> None:
     worker.start()
 
 
-def pause_scan(db: Session, scan: Scan) -> Scan:
+def _engine_control(scan: Scan, action: str) -> list[str]:
+    """Pause or resume the scan engines themselves, not just the platform's status."""
+    meta = scan.engine_metadata or {}
+    done: list[str] = []
+    try:
+        if scan.tool == "zap":
+            client = ZAPClient()
+            if meta.get("active_scan_id") not in (None, ""):
+                getattr(client, f"{action}_active_scan")(str(meta["active_scan_id"]))
+                done.append(f"zap active scan {action}d")
+            elif meta.get("spider_scan_id") not in (None, ""):
+                getattr(client, f"{action}_spider")(str(meta["spider_scan_id"]))
+                done.append(f"zap spider {action}d")
+            from app.services import web_pipeline as wp
+
+            count = getattr(wp, f"{action}_background_checks")(str(scan.id))
+            if count:
+                done.append(f"{count} web check process(es) {action}d")
+        elif scan.tool in {"openvas", "nmap"} and meta.get("remote_task_id"):
+            client = OpenVASClient()
+            if action == "pause":
+                client.stop_task(str(meta["remote_task_id"]))
+                done.append("openvas task stopped")
+            else:
+                client.resume_task(str(meta["remote_task_id"]))
+                done.append("openvas task resumed")
+    except Exception as exc:  # the status change still applies; record what the engine said
+        done.append(f"engine {action} failed: {exc}")
+    return done
+
+
+def pause_scan(db: Session, scan: Scan, actor: str | None = None) -> Scan:
     if scan.status in {"completed", "failed", "cancelled"}:
         return scan
+    engine = _engine_control(scan, "pause")
     _set_scan_state(
         db,
         scan,
         status="paused",
         error_message="Assessment paused. Resume when you are ready to continue.",
     )
-    _append_audit_log(db, scan, "scan.pause")
+    _append_audit_log(db, scan, "scan.pause", {"tool": scan.tool, "target": scan.target, "engine": engine}, actor=actor)
     return scan
 
 
-def resume_scan(db: Session, scan: Scan) -> Scan:
+def resume_scan(db: Session, scan: Scan, actor: str | None = None) -> Scan:
     if scan.status != "paused":
         return scan
 
@@ -1373,13 +1406,12 @@ def resume_scan(db: Session, scan: Scan) -> Scan:
         message = None if remote_task_id else "Mobile engine resumed. Analysis running in background."
     else:
         message = None if remote_task_id else "Network engine resumed. Dual-engine scan running in background."
+    engine = _engine_control(scan, "resume")
     _set_scan_state(db, scan, status=next_status, error_message=message)
-    _append_audit_log(db, scan, "scan.resume")
+    _append_audit_log(db, scan, "scan.resume", {"tool": scan.tool, "target": scan.target, "engine": engine}, actor=actor)
 
-    # Clear active worker lock if stuck so thread can launch cleanly
-    with _worker_lock:
-        _active_workers.discard(str(scan.id))
-
+    # A worker that is still alive (sleeping while paused) picks the scan up again; the enqueue calls
+    # below are no-ops then and only start a worker when none is running (e.g. after an API restart).
     if scan.tool in {"openvas", "nmap"}:
         enqueue_openvas_scan(str(scan.id))
     elif scan.tool == "zap":
@@ -1389,13 +1421,32 @@ def resume_scan(db: Session, scan: Scan) -> Scan:
     return scan
 
 
-def cancel_scan(db: Session, scan: Scan) -> Scan:
+def cancel_scan(db: Session, scan: Scan, actor: str | None = None) -> Scan:
     if scan.status in {"completed", "failed", "cancelled"}:
         return scan
 
-    remote_task_id = (scan.engine_metadata or {}).get("remote_task_id")
-    if scan.tool == "openvas" and remote_task_id:
-        OpenVASClient().stop_task(str(remote_task_id))
+    metadata = scan.engine_metadata or {}
+    remote_task_id = metadata.get("remote_task_id")
+    engine: list[str] = []
+    try:
+        if scan.tool == "openvas" and remote_task_id:
+            OpenVASClient().stop_task(str(remote_task_id))
+            engine.append("openvas task stopped")
+        elif scan.tool == "zap":
+            client = ZAPClient()
+            if metadata.get("active_scan_id") not in (None, ""):
+                client.stop_active_scan(str(metadata["active_scan_id"]))
+                engine.append("zap active scan stopped")
+            if metadata.get("spider_scan_id") not in (None, ""):
+                client.stop_spider(str(metadata["spider_scan_id"]))
+                engine.append("zap spider stopped")
+            from app.services import web_pipeline as wp
+
+            wp.resume_background_checks(str(scan.id))  # a stopped process must be resumed to die cleanly
+            wp.cancel_background_checks(str(scan.id))
+            engine.append("web checks cancelled")
+    except Exception as exc:
+        engine.append(f"engine stop failed: {exc}")
 
     _set_scan_state(
         db,
@@ -1406,7 +1457,7 @@ def cancel_scan(db: Session, scan: Scan) -> Scan:
     scan.finished_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(scan)
-    _append_audit_log(db, scan, "scan.cancel")
+    _append_audit_log(db, scan, "scan.cancel", {"tool": scan.tool, "target": scan.target, "engine": engine}, actor=actor)
     return scan
 
 

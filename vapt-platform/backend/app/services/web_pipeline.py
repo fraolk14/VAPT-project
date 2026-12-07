@@ -306,6 +306,33 @@ def collect_background_checks(key: str, timeout: float) -> dict[str, Any] | None
         return None
 
 
+def _signal_background_checks(key: str, sig) -> int:
+    count = 0
+    for proc in list(_job_procs.get(key, [])):
+        try:
+            if proc.poll() is None:
+                proc.send_signal(sig)
+                count += 1
+        except Exception:
+            pass
+    return count
+
+
+def pause_background_checks(key: str) -> int:
+    """Freeze the running tool processes (nuclei, katana, ...) of a scan. Returns how many."""
+    import signal
+
+    sig = getattr(signal, "SIGSTOP", None)
+    return _signal_background_checks(key, sig) if sig is not None else 0
+
+
+def resume_background_checks(key: str) -> int:
+    import signal
+
+    sig = getattr(signal, "SIGCONT", None)
+    return _signal_background_checks(key, sig) if sig is not None else 0
+
+
 def cancel_background_checks(key: str) -> None:
     _job_cancelled.add(key)
     for proc in list(_job_procs.get(key, [])):
