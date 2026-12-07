@@ -25,7 +25,7 @@ from app.services.platform import (
     summarize_attack_surface,
     verify_hook_secret,
 )
-from app.services.security import enforce_roles, get_current_user
+from app.services.security import enforce_roles, get_current_user, normalize_role
 
 router = APIRouter(prefix="/platform", tags=["Platform"])
 
@@ -83,7 +83,10 @@ def create_public_api_key(
     current_user: User = Depends(get_current_user),
 ):
     enforce_roles(current_user, "admin")
-    key, secret = create_api_key(db, payload.name, payload.role_scope)
+    scope = normalize_role(payload.role_scope)
+    if scope not in ("viewer", "analyst", "admin"):
+        raise HTTPException(status_code=400, detail="role_scope must be viewer, analyst or admin")
+    key, secret = create_api_key(db, payload.name, scope, owner_user_id=current_user.id)
     return ApiKeyCreateResponse.model_validate({**key.__dict__, "secret": secret})
 
 

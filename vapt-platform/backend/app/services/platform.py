@@ -17,14 +17,15 @@ def _hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
-def create_api_key(db: Session, name: str, role_scope: str) -> tuple[PublicApiKey, str]:
+def create_api_key(db: Session, name: str, role_scope: str, owner_user_id: str | None = None) -> tuple[PublicApiKey, str]:
     secret = f"vapt_{secrets.token_urlsafe(24)}"
     key = PublicApiKey(
         name=name,
-        key_prefix=secret[:12],
+        key_prefix=secret[:12],  # API_KEY_PREFIX_LEN in services/security.py
         key_hash=_hash_secret(secret),
         role_scope=role_scope,
         enabled=True,
+        owner_user_id=owner_user_id,
     )
     db.add(key)
     db.commit()

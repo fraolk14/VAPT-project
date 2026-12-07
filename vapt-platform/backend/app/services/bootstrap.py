@@ -6,6 +6,8 @@ from app.database import engine
 def ensure_runtime_schema() -> None:
     statements = [
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_secret VARCHAR",
+        "ALTER TABLE public_api_keys ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR REFERENCES users(id) ON DELETE CASCADE",
+        "CREATE INDEX IF NOT EXISTS ix_public_api_keys_owner_user_id ON public_api_keys (owner_user_id)",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS role_id INTEGER",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ",
