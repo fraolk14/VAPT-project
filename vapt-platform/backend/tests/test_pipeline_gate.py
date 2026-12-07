@@ -59,6 +59,9 @@ class PipelineGateTests(unittest.TestCase):
                                           headers={"X-Hook-Token": self.secret}).status_code, 404)
         self.assertEqual(self.post({"findings": "nope"}).status_code, 400)
         self.assertEqual(self.post({"findings": [], "gate": {"fail_on": "sometimes"}}).status_code, 400)
+        self.assertEqual(self.post({"runs": [{"tool": {"driver": "x"}, "results": []}]}).status_code, 400)
+        r = self.post({"findings": [{"title": "t", "severity": "low", "cvss_score": "n/a", "cve_id": 123}]})
+        self.assertEqual(r.status_code, 200, r.text)
 
     def test_gate_and_dedup_across_runs(self):
         run1 = {"tool": "trivy", "findings": [

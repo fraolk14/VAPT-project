@@ -72,6 +72,18 @@ def normalize_severity(value: Any, cvss: Any = None) -> tuple[str, bool]:
     return "medium", not text
 
 
+def _float(value: Any) -> float | None:
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return None
+    return score if 0 <= score <= 10 else None
+
+
+def _str(value: Any, limit: int) -> str | None:
+    return str(value)[:limit] if value not in (None, "") else None
+
+
 def _text(obj: Any) -> str:
     if isinstance(obj, dict):
         return str(obj.get("text") or obj.get("markdown") or "")
@@ -204,7 +216,10 @@ def ingest(db: Session, hook: DevSecOpsHook, payload: dict) -> DevSecOpsEvent:
     sarif = payload.get("sarif") if isinstance(payload.get("sarif"), dict) else payload
     if isinstance(sarif.get("runs"), list):
         fmt = "sarif"
-        raw_items, tools = items_from_sarif(sarif)
+        try:
+            raw_items, tools = items_from_sarif(sarif)
+        except (AttributeError, TypeError, KeyError, IndexError) as exc:
+            raise IngestError(f"The SARIF log is malformed ({type(exc).__name__}).") from exc
     else:
         fmt = "vap"
         raw = payload.get("findings", [])
@@ -273,9 +288,9 @@ def ingest(db: Session, hook: DevSecOpsHook, payload: dict) -> DevSecOpsEvent:
             f.scan_id = scan.id
             f.last_seen = now
             f.severity = item["severity"]
-            f.cvss_score = item.get("cvss_score") if item.get("cvss_score") is not None else f.cvss_score
+            f.cvss_score = _float(item.get("cvss_score")) if _float(item.get("cvss_score")) is not None else f.cvss_score
             f.evidence = evidence or f.evidence
-            f.remediation = item.get("remediation") or f.remediation
+            f.remediation = _str(item.get("remediation"), 20000) or f.remediation
             f.finding_metadata = {**(f.finding_metadata or {}), **meta}
             if f.status == "resolved":
                 f.status = "open"
@@ -301,12 +316,12 @@ def ingest(db: Session, hook: DevSecOpsHook, payload: dict) -> DevSecOpsEvent:
             protocol=str(item.get("protocol") or "pipeline")[:40],
             service=str(item.get("service") or "ci")[:80],
             state="open",
-            cve_id=item.get("cve_id"),
-            cvss_score=item.get("cvss_score") if isinstance(item.get("cvss_score"), (int, float)) else None,
+            cve_id=_str(item.get("cve_id"), 40),
+            cvss_score=_float(item.get("cvss_score")),
             severity=item["severity"],
             confidence=0.75,
             evidence=evidence,
-            remediation=item.get("remediation"),
+            remediation=_str(item.get("remediation"), 20000),
             compliance_map=item.get("compliance_map") if isinstance(item.get("compliance_map"), list) else ["OWASP ASVS"],
             finding_metadata=meta,
             last_seen=now,
