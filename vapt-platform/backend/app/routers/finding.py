@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 from itertools import chain
 
@@ -18,6 +19,7 @@ from app.services.orchestrator import create_scan, enqueue_mobsf_scan, enqueue_o
 from app.services.security import enforce_roles, get_current_user
 
 router = APIRouter(prefix="/findings", tags=["Findings"])
+logger = logging.getLogger(__name__)
 
 SEVERITY_SORT = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1}
 
@@ -270,6 +272,7 @@ def get_finding_detail(finding_id: str, db: Session = Depends(get_db)):
 def update_finding(
     finding_id: str,
     payload: FindingUpdate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -319,6 +322,7 @@ def update_finding(
             },
         }
 
+    assignment_email: dict | None = None
     if payload.assigned_to is not None:
         previous_assignee = finding.assigned_to
         finding.assigned_to = payload.assigned_to
@@ -330,18 +334,8 @@ def update_finding(
             except Exception:
                 pass  # a notification problem must never block the assignment itself
             assigned_user = db.query(User).filter(User.username == payload.assigned_to).first()
-            if assigned_user and assigned_user.email:
-                try:
-                    send_finding_assignment_email(
-                        email=assigned_user.email,
-                        username=assigned_user.username,
-                        finding_title=finding.title,
-                        severity=finding.severity or "info",
-                        target=_finding_target(finding),
-                        details=_finding_details_text(finding),
-                    )
-                except Exception:
-                    pass
+            if assigned_user and assigned_user.email and assigned_user.is_active:
+                assignment_email = {"email": assigned_user.email, "username": assigned_user.username}
     if payload.team_name is not None:
         finding.team_name = payload.team_name
     if payload.sla_due_at is not None:
@@ -382,7 +376,36 @@ def update_finding(
     queue_alert_events(db, finding, rules)
     scan_finished_at = db.query(Scan.finished_at).filter(Scan.id == finding.scan_id).scalar()
     asset = db.get(Asset, finding.asset_id) if finding.asset_id else None
+    if assignment_email:
+        # Sent only after the assignment is saved, and in the background so a slow or
+        # unreachable mail server never delays or fails the assignment itself.
+        background_tasks.add_task(
+            _send_assignment_email_safe,
+            **assignment_email,
+            finding_id=str(finding.id),
+            finding_title=finding.title,
+            severity=finding.severity or "info",
+            target=_finding_target(finding, asset),
+            details=_finding_details_text(finding),
+            assigned_by=current_user.username,
+            team_name=finding.team_name,
+            service=finding.service,
+            port=finding.port,
+            protocol=finding.protocol,
+            cve_id=finding.cve_id,
+            cvss_score=finding.cvss_score,
+            remediation=finding.remediation,
+            sla_due_at=finding.sla_due_at,
+            detected_at=finding.detected_at,
+        )
     return FindingOut.model_validate(_serialize_finding(finding, scan_finished_at, asset))
+
+
+def _send_assignment_email_safe(**fields) -> None:
+    try:
+        send_finding_assignment_email(**fields)
+    except Exception as exc:  # never let a mail problem surface as a request error
+        logger.warning("Finding assignment e-mail to %s failed: %s", fields.get("username"), exc)
 
 
 @router.delete("/{finding_id}", status_code=200)
