@@ -86,6 +86,7 @@ def _append_audit_log(db: Session, scan: Scan, action: str, details: dict[str, A
             resource_type="scan",
             resource_id=str(scan.id),
             details=details or {"tool": scan.tool, "target": scan.target},
+            tenant_id=scan.tenant_id or "default",
         )
     )
     db.commit()
@@ -277,7 +278,21 @@ def _upsert_asset_from_finding(db: Session, scan: Scan, item: dict[str, Any], me
     return asset
 
 
+def _scope_to_scan(db: Session, scan: Scan) -> None:
+    """Worker sessions see and create only the scan's tenant's data (assets, triage, scope)."""
+    from app.services.tenancy import DEFAULT_TENANT, scope_session
+
+    scope_session(db, scan.tenant_id or DEFAULT_TENANT)
+
+
 def _store_findings(db: Session, scan: Scan, normalized_findings: list[dict[str, Any]]) -> None:
+    from app.services.tenancy import scoped_to
+
+    with scoped_to(db, scan.tenant_id):
+        _store_findings_scoped(db, scan, normalized_findings)
+
+
+def _store_findings_scoped(db: Session, scan: Scan, normalized_findings: list[dict[str, Any]]) -> None:
     if not normalized_findings:
         return
 
@@ -1240,6 +1255,7 @@ def _background_openvas_worker(scan_id: str) -> None:
                 scan = db.get(Scan, scan_id)
                 if not scan or _lost_claim(scan):
                     return
+                _scope_to_scan(db, scan)
 
                 report_retry_pending = bool((scan.engine_metadata or {}).get("report_retry_pending"))
                 if scan.status in {"failed", "cancelled"}:
@@ -1390,6 +1406,7 @@ def _background_zap_worker(scan_id: str) -> None:
                 scan = db.get(Scan, scan_id)
                 if not scan or _lost_claim(scan):
                     return
+                _scope_to_scan(db, scan)
                 if scan.status in {"completed", "failed", "cancelled"}:
                     return
                 if scan.status == "paused":
@@ -1448,6 +1465,7 @@ def _background_mobsf_worker(scan_id: str) -> None:
                 scan = db.get(Scan, scan_id)
                 if not scan or _lost_claim(scan):
                     return
+                _scope_to_scan(db, scan)
                 if scan.status in {"completed", "failed", "cancelled"}:
                     return
                 if scan.status == "paused":

@@ -31,6 +31,7 @@ class Group(Base):
     name = Column(String, unique=True, nullable=False, index=True)
     description = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    tenant_id = Column(String, nullable=False, default="default", index=True)
 
     users = relationship("User", secondary=user_group_association, back_populates="groups_rel")
     policies = relationship("Policy", back_populates="group", cascade="all, delete-orphan")

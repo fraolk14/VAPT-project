@@ -87,6 +87,7 @@ class UserCreateSchema(BaseModel):
     role_id: int | None = None
     group_ids: list[int] | None = []
     mfa_enabled: bool = False  # ignored: users enrol MFA themselves
+    tenant_id: str | None = None  # platform operator only; default: the caller's (or X-Tenant-ID) tenant
 
 
 class UserUpdateSchema(BaseModel):
@@ -164,6 +165,7 @@ def list_users(db: Session = Depends(get_db)):
             "last_login_ip": u.last_login_ip,
             "active_sessions": active_sessions.get(u.id, 0),
             "created_at": u.created_at.isoformat() if u.created_at else None,
+            "tenant_id": u.tenant_id,
             "groups": [g.name for g in u.groups_rel] if hasattr(u, "groups_rel") else [],
             "group_ids": [g.id for g in u.groups_rel] if hasattr(u, "groups_rel") else [],
         })
@@ -177,18 +179,30 @@ def create_user(payload: UserCreateSchema, db: Session = Depends(get_db), actor:
     email = payload.email.strip().lower()
     if not _EMAIL_RE.match(email):
         raise HTTPException(status_code=400, detail="Enter a valid email address.")
-    if db.query(User).filter(User.email == email).first():
+    # Sign-in names are unique across all tenants.
+    if db.query(User).filter(User.email == email).execution_options(all_tenants=True).first():
         raise HTTPException(status_code=400, detail="A user with this email already exists.")
     uname = (payload.username or email.split("@")[0]).strip()
-    if db.query(User).filter(User.username == uname).first():
+    if db.query(User).filter(User.username == uname).execution_options(all_tenants=True).first():
         raise HTTPException(status_code=400, detail="That username is taken.")
+    tenant_id = None
+    if payload.tenant_id:
+        from app.models.tenant import Tenant
+        from app.services.tenancy import is_platform_user
+
+        if not is_platform_user(actor):
+            raise HTTPException(status_code=403, detail="Only the platform operator assigns users to organisations.")
+        if db.get(Tenant, payload.tenant_id) is None:
+            raise HTTPException(status_code=400, detail="Unknown organisation.")
+        tenant_id = payload.tenant_id
 
     if payload.password:
         _check_password(payload.password, email=email)
     role_id, role = _role_for(db, payload.role_id)
 
     user = User(email=email, full_name=payload.full_name.strip(), username=uname, password_hash="",
-                role_id=role_id, role=role, mfa_enabled=False, mfa_secret=None, is_active=True, auth_source="local")
+                role_id=role_id, role=role, mfa_enabled=False, mfa_secret=None, is_active=True, auth_source="local",
+                tenant_id=tenant_id)
     # With a password from the admin the user must change it at first sign-in; without one they
     # get a one-time link to choose their own. No password is ever e-mailed.
     prepare_new_user(user, payload.password)
@@ -227,7 +241,7 @@ def update_user(user_id: str, payload: UserUpdateSchema, db: Session = Depends(g
         email = payload.email.strip().lower()
         if not _EMAIL_RE.match(email):
             raise HTTPException(status_code=400, detail="Enter a valid email address.")
-        if db.query(User).filter(User.email == email, User.id != user.id).first():
+        if db.query(User).filter(User.email == email, User.id != user.id).execution_options(all_tenants=True).first():
             raise HTTPException(status_code=400, detail="Another user already has that email.")
         changes["email"] = [user.email, email]
         user.email = email

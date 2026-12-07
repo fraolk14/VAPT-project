@@ -597,10 +597,13 @@ def deliver(kind: str, cfg: dict[str, Any], secret: str | None, events: list[dic
         raise ConnectorError(f"{kind} does not receive events.")
 
 
-def wants(cfg: dict[str, Any], e: dict[str, Any], connector_id: str) -> bool:
+def wants(cfg: dict[str, Any], e: dict[str, Any], connector_id: str, tenant: str = "default") -> bool:
     only = e.get("_only")
     if only:
         return only == connector_id
+    # A customer tenant's SIEM receives only that tenant's events; the operator's receives all.
+    if tenant != "default" and (e.get("tenant") or "default") != tenant:
+        return False
     if e.get("type") not in (cfg.get("events") or DEFAULT_SIEM_EVENTS):
         return False
     if str(e.get("type", "")).startswith("finding"):
@@ -645,7 +648,7 @@ def audit_event(row: AuditLog) -> dict[str, Any]:
         details = {}
     return _stamp({"type": "audit", "severity": "info", "actor": row.actor, "action": row.action,
                    "resource_type": row.resource_type, "resource_id": row.resource_id, "outcome": row.outcome,
-                   "details": details})
+                   "details": details, "tenant": getattr(row, "tenant_id", None) or "default"})
 
 
 def scan_event(scan: Scan) -> dict[str, Any]:
@@ -739,6 +742,7 @@ def _siem_targets() -> list[dict[str, Any]]:
     try:
         rows = db.query(Connector).filter(Connector.kind.in_(SIEM), Connector.enabled.is_(True)).all()
         _cache["connectors"] = [{"id": str(c.id), "kind": c.kind, "name": c.name, "config": dict(c.config or {}),
+                                 "tenant": c.tenant_id or "default",
                                  "secret": decrypt_secret(c.secret) if c.secret else None} for c in rows]
         _cache["at"] = time.monotonic()
     finally:
@@ -776,7 +780,7 @@ def _dispatch(batch: list[dict[str, Any]]) -> None:
     for t in targets:
         cid = t["id"]
         backlog = _backlog.setdefault(cid, collections.deque(maxlen=MAX_BACKLOG))
-        backlog.extend(e for e in batch if wants(t["config"], e, cid))
+        backlog.extend(e for e in batch if wants(t["config"], e, cid, t.get("tenant", "default")))
         if not backlog or now < _retry_at.get(cid, 0):
             continue
         events = list(backlog)

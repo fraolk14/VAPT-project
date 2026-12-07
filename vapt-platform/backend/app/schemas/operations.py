@@ -5,9 +5,15 @@ from pydantic import BaseModel, Field
 
 
 class TenantCreate(BaseModel):
-    name: str
-    slug: str
+    name: str = Field(min_length=1, max_length=120)
+    # Becomes the tenant's id: lower-case letters, digits and dashes.
+    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,40}$")
     settings: dict = Field(default_factory=dict)
+
+
+class TenantUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    status: str | None = Field(default=None, pattern=r"^(active|suspended)$")
 
 
 class TenantResponse(BaseModel):

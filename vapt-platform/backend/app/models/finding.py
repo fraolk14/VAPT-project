@@ -68,6 +68,7 @@ class AuditLog(Base):
     outcome = Column(String, default="success", nullable=False)
     details = Column(JSON, default=dict, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    tenant_id = Column(String, nullable=False, default="default", index=True)
 
 
 class FalsePositiveRule(Base):

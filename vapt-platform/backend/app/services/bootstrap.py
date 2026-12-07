@@ -413,6 +413,13 @@ def ensure_runtime_schema() -> None:
         "ALTER TABLE scheduled_scans ADD COLUMN IF NOT EXISTS last_status VARCHAR",
         "ALTER TABLE scheduled_scans ADD COLUMN IF NOT EXISTS last_message TEXT",
         "ALTER TABLE scheduled_scans ADD COLUMN IF NOT EXISTS last_scan_id VARCHAR",
+        # Multi-tenancy: audit entries and groups belong to a tenant too.
+        "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS tenant_id VARCHAR NOT NULL DEFAULT 'default'",
+        "CREATE INDEX IF NOT EXISTS ix_audit_logs_tenant_id ON audit_logs (tenant_id)",
+        "ALTER TABLE groups ADD COLUMN IF NOT EXISTS tenant_id VARCHAR NOT NULL DEFAULT 'default'",
+        "CREATE INDEX IF NOT EXISTS ix_groups_tenant_id ON groups (tenant_id)",
+        "CREATE INDEX IF NOT EXISTS ix_findings_tenant_id ON findings (tenant_id)",
+        "CREATE INDEX IF NOT EXISTS ix_scans_tenant_id ON scans (tenant_id)",
         # Scan queue: which scanner node holds the scan, until when, and where it may run.
         "ALTER TABLE scans ADD COLUMN IF NOT EXISTS claimed_by VARCHAR",
         "ALTER TABLE scans ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ",

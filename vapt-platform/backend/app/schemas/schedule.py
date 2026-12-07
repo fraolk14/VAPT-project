@@ -50,6 +50,11 @@ class ScheduledScanCreate(BaseModel):
         if unknown:
             raise ValueError(f"Unsupported schedule option(s): {', '.join(sorted(unknown))}")
         value = dict(value or {})
+        if value.get("compliance_pack"):
+            from app.services.compliance_packs import PACK_IDS
+
+            if value["compliance_pack"] not in PACK_IDS:
+                raise ValueError(f"compliance_pack must be one of: {', '.join(PACK_IDS)}")
         if "node_label" in value:
             from app.schemas.scan import _node_label
 

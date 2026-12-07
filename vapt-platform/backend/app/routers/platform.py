@@ -1,3 +1,4 @@
+import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from sqlalchemy.orm import Session
 
@@ -70,10 +71,21 @@ def toggle_plugin(plugin_id: str, db: Session = Depends(get_db), current_user: U
     return plugin
 
 
+def _visible_keys(db: Session, current_user: User):
+    """Keys of the caller's organisation (the operator sees all). Users are tenant-filtered."""
+    from app.services.tenancy import is_platform_user
+
+    q = db.query(PublicApiKey)
+    if not is_platform_user(current_user):
+        owners = [u.id for u in db.query(User).all()]
+        q = q.filter(PublicApiKey.owner_user_id.in_(owners or ["-"]))
+    return q
+
+
 @router.get("/api-keys", response_model=list[ApiKeyResponse])
 def list_api_keys(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     enforce_roles(current_user, "admin")
-    return db.query(PublicApiKey).order_by(PublicApiKey.created_at.desc()).all()
+    return _visible_keys(db, current_user).order_by(PublicApiKey.created_at.desc()).all()
 
 
 @router.post("/api-keys", response_model=ApiKeyCreateResponse)
@@ -93,7 +105,11 @@ def create_public_api_key(
 @router.post("/api-keys/{key_id}/toggle", response_model=ApiKeyResponse)
 def toggle_api_key(key_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     enforce_roles(current_user, "admin")
-    key = db.get(PublicApiKey, key_id)
+    try:
+        key_uuid = uuid.UUID(str(key_id))
+    except ValueError:
+        raise HTTPException(status_code=404, detail="API key not found")
+    key = _visible_keys(db, current_user).filter(PublicApiKey.id == key_uuid).first()
     if not key:
         raise HTTPException(status_code=404, detail="API key not found")
     key.enabled = not key.enabled

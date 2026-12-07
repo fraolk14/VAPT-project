@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.services.tenancy import effective_tenant
 from app.database import get_db
 from app.models.finding import AuditLog
 from app.models.schedule import ScheduledScan
@@ -77,7 +78,7 @@ def create_schedule(payload: ScheduledScanCreate, db: Session = Depends(get_db),
         enabled=payload.enabled,
         next_run_at=_first_run(payload),
         created_by=current_user.username,
-        tenant_id=getattr(current_user, "tenant_id", None) or "default",
+        tenant_id=effective_tenant(db),
     )
     db.add(job)
     db.flush()

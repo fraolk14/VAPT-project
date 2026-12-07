@@ -15,7 +15,7 @@ from sqlalchemy import text
 
 # Register every table the scan workers touch.
 from app.models import (  # noqa: F401
-    agent, ai, alert, asset, auth, connector, credential, finding, operations, platform, scan, scanner, schedule,
+    agent, ai, alert, asset, auth, connector, credential, easm, finding, operations, platform, scan, scanner, schedule,
     scope, tenant, user, vulnerability,
 )
 

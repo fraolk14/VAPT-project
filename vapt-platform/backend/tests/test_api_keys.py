@@ -39,6 +39,7 @@ class FakeDB:
         self.owner = owner
         self.added = []
         self.commits = 0
+        self.info = {}  # Session.info: get_current_user scopes the session to the caller's tenant
 
     def query(self, model):
         if model is PublicApiKey:
@@ -55,7 +56,8 @@ class FakeDB:
 
 
 def _request(method="GET", path="/findings/"):
-    return SimpleNamespace(method=method, url=SimpleNamespace(path=path), client=SimpleNamespace(host="127.0.0.1"))
+    return SimpleNamespace(method=method, url=SimpleNamespace(path=path), client=SimpleNamespace(host="127.0.0.1"),
+                           headers={})
 
 
 def _make(scope="viewer", owner_role="admin", enabled=True, owner_active=True, secret=SECRET):

@@ -55,7 +55,9 @@ def schedule_job(db: Session, job: ScheduledScan) -> ScheduledScan:
 def _schedule_owner(db: Session, job: ScheduledScan) -> User | None:
     if not job.created_by:
         return None
-    return db.query(User).filter(User.username == job.created_by).first()
+    # The owner may be a platform operator outside the schedule's tenant.
+    return (db.query(User).filter(User.username == job.created_by)
+            .execution_options(all_tenants=True).first())
 
 
 def _owner_problem(owner: User | None, job: ScheduledScan) -> str | None:
@@ -83,7 +85,15 @@ def _record(db: Session, job: ScheduledScan, status: str, message: str, scan_id:
 
 
 def launch_scheduled_scan(db: Session, job: ScheduledScan, *, actor: User | None = None, advance: bool = True) -> Scan | None:
-    """Launch one run of a schedule. Returns the scan, or None when the run was blocked."""
+    """Launch one run of a schedule. Returns the scan, or None when the run was blocked. The run
+    belongs to the schedule's tenant: its scope entries authorize it and the scan is stored there."""
+    from app.services.tenancy import scoped_to
+
+    with scoped_to(db, job.tenant_id):
+        return _launch_scheduled_scan(db, job, actor=actor, advance=advance)
+
+
+def _launch_scheduled_scan(db: Session, job: ScheduledScan, *, actor: User | None, advance: bool) -> Scan | None:
     now = _now()
     if advance:
         job.last_run_at = now
@@ -113,6 +123,7 @@ def launch_scheduled_scan(db: Session, job: ScheduledScan, *, actor: User | None
         progress="0",
         error_message="Scheduled assessment queued automatically.",
         triggered_by=owner.id if owner else None,
+        tenant_id=job.tenant_id or "default",
     )
     if not advance:
         job.last_run_at = now
@@ -185,6 +196,12 @@ def run_housekeeping() -> None:
     db = SessionLocal()
     try:
         reopen_expired_risk_acceptances(db)
+        try:
+            from app.services.easm import run_due_discoveries
+
+            run_due_discoveries()
+        except Exception as exc:
+            print(f"[scheduler] EASM discovery failed: {exc}")
         if TICKET_SYNC_SECONDS > 0 and time.monotonic() - _last_ticket_sync > TICKET_SYNC_SECONDS:
             _last_ticket_sync = time.monotonic()
             try:

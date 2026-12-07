@@ -5,14 +5,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from app.database import Base, SessionLocal, engine, get_db
-from app.models import ai, alert, asset, auth, connector, credential, finding, operations, platform, scan, scanner, schedule, scope, tenant, user, vulnerability
+from app.models import ai, alert, asset, auth, connector, credential, easm, finding, operations, platform, scan, scanner, schedule, scope, tenant, user, vulnerability
 from app.routers import agent as agent_router
 from app.routers import ai as ai_router
 from app.routers import alerts as alerts_router
 from app.routers import asset as asset_router
 from app.routers import auth as auth_router
+from app.routers import compliance as compliance_router
 from app.routers import connectors as connectors_router
 from app.routers import credentials as credentials_router
+from app.routers import easm as easm_router
 from app.routers import dashboard as dashboard_router
 from app.routers import finding as finding_router
 from app.routers import hosts as hosts_router
@@ -101,6 +103,8 @@ for _router in (
     credentials_router,
     connectors_router,
     scanners_router,
+    easm_router,
+    compliance_router,
     alerts_router,
     platform_router,
     operations_router,

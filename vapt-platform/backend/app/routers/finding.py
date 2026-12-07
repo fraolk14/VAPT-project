@@ -633,6 +633,7 @@ def validate_fix(
         progress="0",
         error_message="Validation scan queued. A follow-up assessment will verify remediation in the background.",
         triggered_by=current_user.id,
+        tenant_id=source_scan.tenant_id or "default",
     )
     validation_scan = create_scan(db, validation_scan)
     finding.verification_state = "scheduled"
@@ -643,6 +644,7 @@ def validate_fix(
             resource_type="finding",
             resource_id=str(finding.id),
             details={"validation_scan_id": str(validation_scan.id), "source_scan_id": str(source_scan.id)},
+            tenant_id=finding.tenant_id or "default",
         )
     )
     db.commit()

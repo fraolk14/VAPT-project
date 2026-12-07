@@ -197,7 +197,8 @@ class NodeRuntime:
                     scan.finished_at = now
                     scan.claimed_by = scan.lease_expires_at = None
                     db.add(AuditLog(actor=f"scanner:{self.name}", action="scan.failed", resource_type="scan",
-                                    resource_id=sid, details={"reason": problem, "attempts": scan.attempts}))
+                                    resource_id=sid, tenant_id=scan.tenant_id or "default",
+                                    details={"reason": problem, "attempts": scan.attempts}))
                     continue
                 scan.claimed_by = self.id
                 scan.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
@@ -242,9 +243,11 @@ class NodeRuntime:
                 return
             if tool != "mobsf":
                 from app.services.scope import check_target
+                from app.services.tenancy import scoped_to
 
                 try:
-                    decision = check_target(db, scan.target)
+                    with scoped_to(db, scan.tenant_id):
+                        decision = check_target(db, scan.target)
                     allowed, reason = decision.allowed, decision.reason
                 except Exception as exc:  # resolution problems etc.: let the worker report them
                     allowed, reason = True, str(exc)
@@ -253,8 +256,8 @@ class NodeRuntime:
                     scan.error_message = f"Not started: the target is no longer inside the authorized scan scope ({reason})."
                     scan.claimed_by = scan.lease_expires_at = None
                     db.add(AuditLog(actor=f"scanner:{self.name}", action="scan.blocked", resource_type="scan",
-                                    resource_id=scan_id, outcome="failure", details={"target": scan.target,
-                                                                                    "reason": reason}))
+                                    resource_id=scan_id, outcome="failure", tenant_id=scan.tenant_id or "default",
+                                    details={"target": scan.target, "reason": reason}))
                     db.commit()
                     return
             scan.engine_metadata = {**(scan.engine_metadata or {}), "scanner_node": self.name}

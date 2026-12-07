@@ -217,7 +217,10 @@ def check_target(db: Session, target: str, *, now: datetime | None = None) -> Sc
         return ScopeDecision(True, "Scope enforcement is off; the target is not in a protected range.", mode)
 
     matched_outside_window = None
-    for entry in db.query(ScanScope).filter(ScanScope.enabled.is_(True)).all():
+    from app.services.tenancy import effective_tenant
+
+    tenant = effective_tenant(db)
+    for entry in db.query(ScanScope).filter(ScanScope.enabled.is_(True), ScanScope.tenant_id == tenant).all():
         expires = entry.expires_at
         if expires is not None and expires.tzinfo is None:
             expires = expires.replace(tzinfo=timezone.utc)
