@@ -17,8 +17,8 @@ Before calling this version finished, fix the **identity layer** (LDAP, SSO and 
 | Priority | Count | Theme |
 |---|---|---|
 | Critical | 1 | LDAP login accepts any password |
-| High | 6 | SSO takeover, PDF injection/SSRF, no scan scope, agent supply chain, no HTTPS, policies not enforced |
-| Medium | 10 | Rate limiting, secrets at rest, finding workflow, pause/cancel, tenancy, headers, ops, scale |
+| High | 5 | SSO takeover, no scan scope, agent supply chain, no HTTPS, policies not enforced |
+| Medium | 11 | PDF markup injection, rate limiting, secrets at rest, finding workflow, pause/cancel, tenancy, headers, ops, scale |
 | Low | 8 | Dead code, small hardening items |
 
 ---
@@ -43,11 +43,11 @@ Before calling this version finished, fix the **identity layer** (LDAP, SSO and 
   - The callback does not check `is_active` or MFA.
 - **Fix:** link SSO identities by `(provider_id, sub)` in their own table. Never match local accounts by username. Require `email_verified`. Add a nonce/PKCE bound to the browser, and check `is_active`.
 
-### H2. Scanned-site content is injected into PDF reports, and the PDF engine fetches URLs (High)
-- `backend/app/services/reporting.py:463` `_table_cell` passes finding titles, remediation and evidence (text that comes from the scanned target) to ReportLab `Paragraph` **without escaping**.
-- ReportLab runs with `trustedHosts=None`. In the local API container, a test `<img src="http://169.254.169.254/...">` made the renderer try to fetch that URL. So a hostile scanned site can make the platform issue requests (SSRF), read local image files, or break PDF export for everyone.
-- `report_studio.py` already escapes correctly. Only the legacy `reporting.py` path is affected.
-- **Fix:** escape every value in `_table_cell` and in the other `Paragraph(...)` calls in `reporting.py`. At import time, set `rl_config.trustedSchemes = ["data"]` and `rl_config.trustedHosts = []`. Add a test that renders a finding containing `<img>`, `<font>` and `&` markup.
+### H2. Scanned-site content is injected into PDF report markup (High → corrected to Medium)
+- `backend/app/services/reporting.py:463` `_table_cell` passed finding titles, remediation and evidence (text that comes from the scanned target) to ReportLab `Paragraph` **without escaping**.
+- **Correction (verified after the first draft):** ReportLab does **not** fetch remote URLs in this configuration (`trustedHosts=None` blocks URL reads; a local test listener received no request). The first draft wrongly called this SSRF.
+- The real impact: a hostile scanned site can inject links (`<a href>`) and formatting into client-facing PDF reports, or make PDF export fail for everyone (an `<img>` tag raises an error). `report_studio.py` already escaped correctly; only the legacy `reporting.py` path was affected.
+- **Fix:** reduce scanner text to plain text and escape it everywhere it reaches `Paragraph` in `reporting.py`, with a test that renders a finding containing `<img>`, `<a>`, `<font>` and `&` markup.
 
 ### H3. No scan scope or authorization control, and scans are not attributed (High)
 - Any analyst can scan any IP or URL, including third-party sites and the platform's own internal services: `db`, `redis`, the ZAP API, `ollama`, `gvmd`, cloud metadata `169.254.169.254`, and the API itself.
@@ -180,7 +180,7 @@ Ordered by buyer impact (compared with Tenable/Nessus, Qualys, Rapid7, Invicti/B
 ## 7. Recommended plan
 
 **Finish this version (security-blocking, mostly small changes):**
-1. C1, H1, H2 code fixes, each with unit tests.
+1. C1, H1 and H2 (now Medium) code fixes, each with unit tests.
 2. H6: enforce MFA/SSO policy, add the MFA enrollment page, re-auth to disable MFA, `is_active` check at login.
 3. H3 (part 1): record `triggered_by` plus an audit entry for every scan; block internal and metadata ranges.
 4. H5 and M7: HTTPS and security headers on nginx; stop publishing port 8000.

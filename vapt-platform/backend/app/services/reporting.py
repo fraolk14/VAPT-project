@@ -460,13 +460,24 @@ def _header_drawer(company_name: str, logo_path: str | None):
     return _draw
 
 
+def pdf_text(value) -> str:
+    """Scanner-supplied text made safe for ReportLab Paragraph markup.
+
+    Paragraph parses an HTML-like markup (<img>, <a href>, <font>...). Finding titles, evidence and
+    remediation come from scanned targets, so they are reduced to plain text and escaped; otherwise a
+    hostile page could inject links or images into client reports or make PDF export fail."""
+    from xml.sax.saxutils import escape
+
+    from app.services.email_format import readable
+
+    text = readable(value if value is not None else "")
+    return escape(text).replace(chr(10), "<br/>")
+
+
 def _table_cell(value, style):
     if isinstance(value, Paragraph):
         return value
-    if value is None:
-        value = ""
-    paragraph = Paragraph(str(value), style)
-    return paragraph
+    return Paragraph(pdf_text(value), style)
 
 
 def _table(rows, col_widths):
@@ -1127,14 +1138,14 @@ def export_findings_pdf(
     story = []
 
     # 1. Document Header (Matches Live Preview Paper View Top Banner)
-    story.append(Paragraph(header_name, ParagraphStyle("CompHeader", fontName="Helvetica-Bold", fontSize=22, leading=26, textColor=colors.HexColor("#0f172a"))))
-    story.append(Paragraph(title_name, ParagraphStyle("ReportSubTitle", fontName="Helvetica-Bold", fontSize=14, leading=18, textColor=colors.HexColor("#2563eb"), spaceAfter=8)))
-    story.append(Paragraph(f"<b>Author:</b> {author_str} &nbsp;&nbsp;|&nbsp;&nbsp; <b>Generated:</b> {datetime.now(timezone.utc).strftime('%d/%m/%Y')} &nbsp;&nbsp;|&nbsp;&nbsp; <b>Mode:</b> {normalized_mode.upper()}", styles["small"]))
+    story.append(Paragraph(pdf_text(header_name), ParagraphStyle("CompHeader", fontName="Helvetica-Bold", fontSize=22, leading=26, textColor=colors.HexColor("#0f172a"))))
+    story.append(Paragraph(pdf_text(title_name), ParagraphStyle("ReportSubTitle", fontName="Helvetica-Bold", fontSize=14, leading=18, textColor=colors.HexColor("#2563eb"), spaceAfter=8)))
+    story.append(Paragraph(f"<b>Author:</b> {pdf_text(author_str)} &nbsp;&nbsp;|&nbsp;&nbsp; <b>Generated:</b> {datetime.now(timezone.utc).strftime('%d/%m/%Y')} &nbsp;&nbsp;|&nbsp;&nbsp; <b>Mode:</b> {normalized_mode.upper()}", styles["small"]))
     story.append(Spacer(1, 14))
 
     # 2. Section 1: Executive Summary & Risk Overview
     story.append(Paragraph("1. Executive Summary & Risk Overview", styles["section"]))
-    story.append(Paragraph(executive_summary["summary_text"], styles["body"]))
+    story.append(Paragraph(pdf_text(executive_summary["summary_text"]), styles["body"]))
     story.append(Spacer(1, 8))
 
     # 4 Metric Cards Table (Matches Live Preview Grid Cards)

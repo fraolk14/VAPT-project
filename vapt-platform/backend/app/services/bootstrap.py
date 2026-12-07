@@ -441,5 +441,17 @@ def run_data_migrations() -> None:
         if changed:
             db.commit()
             print(f"[Schema Bootstrap] Encrypted {changed} stored SSO client secret(s).")
+
+        from app.models.agent import AgentEnrollmentToken
+        from app.routers.agent import stored_enrollment_token
+
+        hashed = 0
+        for entry in db.query(AgentEnrollmentToken).all():
+            if entry.token and not entry.token.startswith("sha256:"):
+                entry.token = stored_enrollment_token(entry.token)
+                hashed += 1
+        if hashed:
+            db.commit()
+            print(f"[Schema Bootstrap] Hashed {hashed} stored agent enrollment token(s).")
     finally:
         db.close()

@@ -20,6 +20,12 @@ from app.models.user import User
 from app.services.orchestrator import _store_findings, _upsert_asset_from_finding
 from app.services.security import require_admin
 
+def stored_enrollment_token(raw: str) -> str:
+    from app.services.crypto import hash_token
+
+    return "sha256:" + hash_token(raw)
+
+
 router = APIRouter(prefix="/agent", tags=["Windows Endpoint Agent"])
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
@@ -123,9 +129,15 @@ def get_preferred_physical_ip(ip_list: list[str] | None = None, fallback_ip: str
 @router.post("/enroll", response_model=EnrollResponse)
 def enroll_agent_device(request: Request, payload: EnrollRequest, db: Session = Depends(get_db)):
     """Single-use enrollment token bootstrap trust endpoint."""
-    token_entry = db.query(AgentEnrollmentToken).filter(
-        AgentEnrollmentToken.token == payload.token.strip()
-    ).first()
+    presented = payload.token.strip()
+    # Tokens are stored hashed (older plaintext rows are hashed at startup). Lock the row so two
+    # concurrent enrollments cannot both consume a single-use token.
+    token_entry = (
+        db.query(AgentEnrollmentToken)
+        .filter(AgentEnrollmentToken.token == stored_enrollment_token(presented))
+        .with_for_update()
+        .first()
+    )
 
     if not token_entry or token_entry.is_used:
         raise HTTPException(
@@ -133,7 +145,10 @@ def enroll_agent_device(request: Request, payload: EnrollRequest, db: Session = 
             detail="Invalid or previously used enrollment token.",
         )
 
-    if token_entry.expires_at and token_entry.expires_at < datetime.now(timezone.utc):
+    expires_at = token_entry.expires_at
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at and expires_at < datetime.now(timezone.utc):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Enrollment token has expired.",
@@ -176,7 +191,7 @@ def enroll_agent_device(request: Request, payload: EnrollRequest, db: Session = 
         hostname=payload.hostname,
         hardware_id=hardware_id,
         credential_hash=credential_hash,
-        enrollment_token_ref=payload.token,
+        enrollment_token_ref=presented[:12] + "...",
         status="active",
         ip_address=client_ip,
         os_info=payload.os_info,
@@ -421,7 +436,7 @@ def generate_enrollment_token(
     expires_at = datetime.now(timezone.utc) + timedelta(hours=payload.ttl_hours)
 
     entry = AgentEnrollmentToken(
-        token=raw_token,
+        token=stored_enrollment_token(raw_token),
         created_by=current_user.username,
         is_used=False,
         expires_at=expires_at,
@@ -430,8 +445,9 @@ def generate_enrollment_token(
     db.commit()
     db.refresh(entry)
 
+    # The raw token is shown once; only its hash is stored.
     return TokenGenerateResponse(
-        token=entry.token,
+        token=raw_token,
         created_at=entry.created_at,
         expires_at=entry.expires_at,
     )

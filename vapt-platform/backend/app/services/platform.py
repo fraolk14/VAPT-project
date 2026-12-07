@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hmac
+
 import hashlib
 import secrets
 from collections import defaultdict
@@ -61,7 +63,7 @@ def create_devsecops_hook(
 def verify_hook_secret(hook: DevSecOpsHook, provided_secret: str | None) -> bool:
     if not hook.enabled or not provided_secret:
         return False
-    return hook.secret_hash == _hash_secret(provided_secret)
+    return hmac.compare_digest(hook.secret_hash or "", _hash_secret(provided_secret))
 
 
 def record_devsecops_event(
