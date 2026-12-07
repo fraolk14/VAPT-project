@@ -13,6 +13,11 @@ api.interceptors.request.use((config) => {
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
+  // Platform operators can act for one customer organisation (the server ignores this for others).
+  const tenant = window.localStorage.getItem("vapt_tenant");
+  if (token && tenant) {
+    config.headers["X-Tenant-ID"] = tenant;
+  }
   return config;
 });
 
@@ -26,8 +31,20 @@ api.interceptors.response.use(
       window.localStorage.removeItem("vapt_token");
       window.dispatchEvent(new CustomEvent("vapt:session-ended"));
     }
+    // The organisation picked in the switcher was removed or suspended: fall back to all organisations.
+    if (error?.response?.status === 400 && String(error?.response?.data?.detail || "").includes("X-Tenant-ID")) {
+      window.localStorage.removeItem("vapt_tenant");
+      window.dispatchEvent(new CustomEvent("vapt:tenant-changed"));
+    }
     return Promise.reject(error);
   },
 );
+
+export const errText = (err, fallback = "That didn't work.") => {
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) return detail.map((d) => (typeof d === "string" ? d : d.msg || JSON.stringify(d))).join(", ");
+  return fallback;
+};
 
 export default api;

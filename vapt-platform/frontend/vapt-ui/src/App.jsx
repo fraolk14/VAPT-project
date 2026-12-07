@@ -8,7 +8,6 @@ import "./theme.css";
 import Assets from "./pages/Assets";
 import AIRemediation from "./pages/AIRemediation";
 import AccessDenied from "./pages/AccessDenied";
-import Admin from "./pages/Admin";
 import Analytics from "./pages/Analytics";
 import CommandCenter from "./pages/CommandCenter";
 import Developer from "./pages/Developer";
@@ -26,6 +25,17 @@ import ThreatIntelligence from "./pages/ThreatIntelligence";
 import UnauthorizedSoftware from "./pages/UnauthorizedSoftware";
 import AgentManagement from "./pages/AgentManagement";
 import Users from "./pages/Users";
+import Account from "./pages/Account";
+import Compliance from "./pages/Compliance";
+import Connectors from "./pages/Connectors";
+import Credentials from "./pages/Credentials";
+import DeltaReport from "./pages/DeltaReport";
+import Easm from "./pages/Easm";
+import Organisations from "./pages/Organisations";
+import Scanners from "./pages/Scanners";
+import Schedules from "./pages/Schedules";
+import Scope from "./pages/Scope";
+import "./console.css";
 
 class SafeErrorBoundary extends React.Component {
   constructor(props) {
@@ -65,6 +75,7 @@ function App() {
     user: null,
     error: "",
     awaitingMfa: false,
+    step: null,
   });
   const [publicAuthConfig, setPublicAuthConfig] = useState({
     policy: {
@@ -98,9 +109,15 @@ function App() {
       });
     });
 
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("sso_callback") === "1") {
+      finishSsoCallback(params);
+      return;
+    }
+
     const token = window.localStorage.getItem("vapt_token");
     if (!token) {
-      setAuthState({ status: "anonymous", user: null, error: "", awaitingMfa: false });
+      setAuthState({ status: "anonymous", user: null, error: "", awaitingMfa: false, step: null });
       return;
     }
 
@@ -111,8 +128,10 @@ function App() {
       })
       .catch(() => {
         window.localStorage.removeItem("vapt_token");
-        setAuthState({ status: "anonymous", user: null, error: "", awaitingMfa: false });
+        setAuthState({ status: "anonymous", user: null, error: "", awaitingMfa: false, step: null });
       });
+    // finishSsoCallback is defined below and only reads stable helpers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -176,6 +195,34 @@ function App() {
     return "Unable to sign in. Please check connectivity or server status.";
   };
 
+  // Every sign-in answer (password, MFA, SSO, forced steps) goes through here.
+  const applyTokenResponse = async (data, deviceName) => {
+    if (data.requires_mfa) {
+      setAuthState({ status: "anonymous", user: null, error: "", awaitingMfa: true, step: null });
+      return;
+    }
+    if (data.requires_password_change || data.requires_mfa_enrollment) {
+      setAuthState({
+        status: "anonymous", user: null, error: "", awaitingMfa: false,
+        step: { kind: data.requires_password_change ? "password_change" : "mfa_enroll", ticket: data.step_ticket, deviceName },
+      });
+      return;
+    }
+    if (!data.access_token) throw new Error("The server did not return a session.");
+    window.localStorage.setItem("vapt_token", data.access_token);
+    window.localStorage.removeItem("vapt_tenant");
+    const profileResponse = await api.get("/auth/me");
+    setAuthState({ status: "authenticated", user: profileResponse.data, error: "", awaitingMfa: false, step: null });
+    navigate("/", { replace: true });
+  };
+
+  const failSignIn = (error) => {
+    window.localStorage.removeItem("vapt_token");
+    const errorMsg = extractErrorMessage(error);
+    console.error("Sign in failed:", error, errorMsg);
+    setAuthState({ status: "anonymous", user: null, error: errorMsg, awaitingMfa: false, step: null });
+  };
+
   const handleLogin = async ({ username, password, otpCode, captchaToken, deviceName }) => {
     if (!username?.trim() || !password) {
       setAuthState((current) => ({
@@ -199,44 +246,81 @@ function App() {
       const tokenResponse = await api.post("/auth/login", form, {
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
       });
-
-      if (tokenResponse.data.requires_mfa) {
-        setAuthState({
-          status: "anonymous",
-          user: null,
-          error: "",
-          awaitingMfa: true,
-        });
-        return;
-      }
-
-      window.localStorage.setItem("vapt_token", tokenResponse.data.access_token);
-
-      const profileResponse = await api.get("/auth/me");
-      setAuthState({
-        status: "authenticated",
-        user: profileResponse.data,
-        error: "",
-        awaitingMfa: false,
-      });
-      navigate("/", { replace: true });
+      await applyTokenResponse(tokenResponse.data, deviceName);
     } catch (error) {
-      window.localStorage.removeItem("vapt_token");
-      const errorMsg = extractErrorMessage(error);
-      console.error("Sign in failed:", error, errorMsg);
-      setAuthState({
-        status: "anonymous",
-        user: null,
-        error: errorMsg,
-        awaitingMfa: false,
-      });
+      failSignIn(error);
     }
   };
+
+  // Forced steps during sign-in: a temporary password must be replaced, or MFA set up.
+  const handleStepPassword = async (newPassword) => {
+    const step = authState.step;
+    setAuthState((current) => ({ ...current, status: "submitting", error: "" }));
+    try {
+      const res = await api.post("/auth/step/password", { ticket: step.ticket, new_password: newPassword, device_name: step.deviceName });
+      await applyTokenResponse(res.data, step.deviceName);
+    } catch (error) {
+      const expired = error?.response?.status === 401;
+      setAuthState((current) => ({
+        ...current, status: "anonymous", error: extractErrorMessage(error), step: expired ? null : current.step,
+      }));
+    }
+  };
+
+  const handleStepMfaStart = async () => {
+    const res = await api.post("/auth/step/mfa/start", { ticket: authState.step.ticket });
+    return res.data;
+  };
+
+  const handleStepMfaFinish = async (code) => {
+    const step = authState.step;
+    setAuthState((current) => ({ ...current, status: "submitting", error: "" }));
+    try {
+      const res = await api.post("/auth/step/mfa/finish", { ticket: step.ticket, code, device_name: step.deviceName });
+      await applyTokenResponse(res.data, step.deviceName);
+    } catch (error) {
+      const expired = error?.response?.status === 401;
+      setAuthState((current) => ({
+        ...current, status: "anonymous", error: extractErrorMessage(error), step: expired ? null : current.step,
+      }));
+    }
+  };
+
+  async function finishSsoCallback(params) {
+    const provider = params.get("provider") || "";
+    window.history.replaceState(null, "", "/");
+    let saved = {};
+    try {
+      saved = JSON.parse(window.sessionStorage.getItem("vapt_sso_binding") || "{}");
+    } catch {
+      saved = {};
+    }
+    window.sessionStorage.removeItem("vapt_sso_binding");
+    if (params.get("error")) {
+      setAuthState({ status: "anonymous", user: null, error: params.get("error_description") || "The identity provider cancelled the sign-in.", awaitingMfa: false, step: null });
+      return;
+    }
+    if (!saved.binding || saved.provider !== provider) {
+      setAuthState({ status: "anonymous", user: null, error: "This sign-in was started in a different browser or tab. Start it again here.", awaitingMfa: false, step: null });
+      return;
+    }
+    setAuthState((current) => ({ ...current, status: "submitting", error: "" }));
+    try {
+      const res = await api.get(`/auth/sso/${encodeURIComponent(provider)}/callback`, {
+        params: { code: params.get("code") || "", state: params.get("state") || "", binding: saved.binding, device_name: "SSO browser" },
+      });
+      await applyTokenResponse(res.data, "SSO browser");
+    } catch (error) {
+      failSignIn(error);
+    }
+  }
 
   const handleStartSso = async (providerId) => {
     try {
       const response = await api.get(`/auth/sso/${providerId}/start`);
       if (response.data?.redirect_url) {
+        // The browser keeps the binding; the callback must present it (login CSRF protection).
+        window.sessionStorage.setItem("vapt_sso_binding", JSON.stringify({ provider: String(providerId), binding: response.data.binding }));
         window.location.href = response.data.redirect_url;
       }
     } catch (error) {
@@ -255,14 +339,15 @@ function App() {
       // Already expired or offline: clearing the token locally is all that's left to do.
     }
     window.localStorage.removeItem("vapt_token");
-    setAuthState({ status: "anonymous", user: null, error: "", awaitingMfa: false });
+    window.localStorage.removeItem("vapt_tenant");
+    setAuthState({ status: "anonymous", user: null, error: "", awaitingMfa: false, step: null });
     navigate("/", { replace: true });
   };
 
   useEffect(() => {
     const onSessionEnded = () => {
       setAuthState((current) => (current.status === "authenticated"
-        ? { status: "anonymous", user: null, error: "Your session ended. Sign in again.", awaitingMfa: false }
+        ? { status: "anonymous", user: null, error: "Your session ended. Sign in again.", awaitingMfa: false, step: null }
         : current));
     };
     window.addEventListener("vapt:session-ended", onSessionEnded);
@@ -288,6 +373,11 @@ function App() {
         errorMessage={authState.error}
         awaitingMfa={authState.awaitingMfa}
         onCancelMfa={() => setAuthState((current) => ({ ...current, awaitingMfa: false, error: "" }))}
+        step={authState.step}
+        onStepPassword={handleStepPassword}
+        onStepMfaStart={handleStepMfaStart}
+        onStepMfaFinish={handleStepMfaFinish}
+        onCancelStep={() => setAuthState((current) => ({ ...current, step: null, error: "" }))}
       />
     );
   }
@@ -320,7 +410,7 @@ function App() {
               />
               <Route path="/hosts" element={<Hosts canOperate={canEditFindings(authState.user)} />} />
               <Route path="/findings" element={<Findings findings={findings} users={users} groups={groups} canEdit={canEditFindings(authState.user)} />} />
-              <Route path="/findings/:findingId" element={<FindingDetail />} />
+              <Route path="/findings/:findingId" element={<FindingDetail user={authState.user} />} />
               <Route path="/attack-map" element={<GlobalAttackMap />} />
               <Route path="/threat-intelligence" element={<ThreatIntelligence />} />
               <Route path="/shadow-it" element={<ShadowIT canOperate={canEditFindings(authState.user)} />} />
@@ -328,6 +418,16 @@ function App() {
               <Route path="/unauthorized-software" element={<UnauthorizedSoftware canOperate={canEditFindings(authState.user)} />} />
               <Route path="/agent-management" element={<AgentManagement canAdmin={String(authState.user?.role || "").toLowerCase() === "admin"} />} />
               <Route path="/reports" element={<Reports canBrand={canEditFindings(authState.user)} />} />
+              <Route path="/reports/delta" element={<DeltaReport />} />
+              <Route path="/compliance" element={<Compliance />} />
+              <Route path="/easm" element={<Easm user={authState.user} />} />
+              <Route path="/scope" element={<Scope user={authState.user} />} />
+              <Route path="/schedules" element={<Schedules user={authState.user} />} />
+              <Route path="/credentials" element={<Credentials user={authState.user} />} />
+              <Route path="/connectors" element={<Connectors user={authState.user} />} />
+              <Route path="/scanners" element={<Scanners user={authState.user} />} />
+              <Route path="/organisations" element={<Organisations user={authState.user} />} />
+              <Route path="/account" element={<Account user={authState.user} onUserChange={(u) => setAuthState((current) => ({ ...current, user: { ...current.user, ...u } }))} />} />
               <Route path="/admin" element={<Users currentUser={authState.user} />} />
               <Route path="/users" element={<Users currentUser={authState.user} />} />
               <Route
@@ -362,7 +462,8 @@ function RoleGuard({ user, allow, children, fallbackTitle, fallbackMessage }) {
 
 // Mirrors the backend's role mapping: admins and analysts (incl. "SecurityEngineer") may triage.
 // Pages that draw their own command-center title band.
-const FULL_BLEED_ROUTES = new Set(["/", "/findings", "/scans", "/assets", "/agent-management", "/reports", "/attack-map", "/threat-intelligence", "/insights", "/misconfigurations", "/shadow-it", "/unauthorized-software", "/integrations", "/admin", "/users", "/ai-remediation", "/hosts"]);
+const FULL_BLEED_ROUTES = new Set(["/", "/findings", "/scans", "/assets", "/agent-management", "/reports", "/attack-map", "/threat-intelligence", "/insights", "/misconfigurations", "/shadow-it", "/unauthorized-software", "/integrations", "/admin", "/users", "/ai-remediation", "/hosts",
+  "/reports/delta", "/compliance", "/easm", "/scope", "/schedules", "/credentials", "/connectors", "/scanners", "/organisations", "/account"]);
 
 function canEditFindings(user) {
   const role = String(user?.role || "").toLowerCase().replace(/[\s_-]/g, "");
