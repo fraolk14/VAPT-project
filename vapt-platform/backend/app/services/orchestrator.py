@@ -278,12 +278,17 @@ def _store_findings(db: Session, scan: Scan, normalized_findings: list[dict[str,
     if not normalized_findings:
         return
 
+    from app.services.finding_workflow import deletion_key
+
     rules = db.query(FalsePositiveRule).filter(FalsePositiveRule.enabled.is_(True)).all()
     correlated_findings = [correlate_finding(item, db=db) for item in normalized_findings]
+    deleted_keys = set((scan.engine_metadata or {}).get("deleted_finding_keys", []))
 
     for item in correlated_findings:
         status = "open"
         metadata = item.get("metadata", {})
+        if deleted_keys and deletion_key(item["title"], item["port"], item["protocol"], metadata) in deleted_keys:
+            continue  # deleted by an analyst; re-processing this scan must not bring it back
         for rule in rules:
             title_match = rule.title_pattern.lower() in item["title"].lower()
             cve_match = not rule.cve_id or rule.cve_id == item.get("cve_id")
@@ -329,9 +334,25 @@ def _store_findings(db: Session, scan: Scan, normalized_findings: list[dict[str,
             existing.status = status
 
         else:
+            carried: dict[str, Any] = {}
+            if status == "open":
+                from app.services.finding_workflow import inherited_triage
+
+                inherited = inherited_triage(db, asset_id=asset.id if asset else None, title=item["title"],
+                                             port=item["port"], protocol=item["protocol"], metadata=metadata)
+                if inherited:
+                    status = inherited.pop("status")
+                    source_finding = inherited.pop("from_finding")
+                    carried = inherited
+                    triage = {**metadata.get("triage", {}), "carried_from": source_finding}
+                    if status == "false_positive":
+                        triage["mark_false_positive"] = True
+                    metadata = {**metadata, "triage": triage}
             db.add(
                 Finding(
+                    **carried,
                     scan_id=scan.id,
+                    tenant_id=scan.tenant_id or "default",
                     asset_id=asset.id if asset else None,
                     title=item["title"],
                     category=item["category"],

@@ -171,12 +171,30 @@ def run_due_schedules() -> int:
     return attempted
 
 
+def run_housekeeping() -> None:
+    """Time-based workflow rules: reopen findings whose risk acceptance expired."""
+    from app.services.finding_workflow import reopen_expired_risk_acceptances
+
+    db = SessionLocal()
+    try:
+        reopen_expired_risk_acceptances(db)
+    finally:
+        db.close()
+
+
 def _scheduler_loop() -> None:
+    last_housekeeping = 0.0
     while True:
         try:
             run_due_schedules()
         except Exception as exc:
             print(f"[scheduler] run failed: {exc}")
+        if time.monotonic() - last_housekeeping > 300:
+            last_housekeeping = time.monotonic()
+            try:
+                run_housekeeping()
+            except Exception as exc:
+                print(f"[scheduler] housekeeping failed: {exc}")
         time.sleep(30)
 
 

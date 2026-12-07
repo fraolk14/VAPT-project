@@ -37,6 +37,24 @@ class Finding(Base):
     finding_metadata = Column(JSON, default=dict, nullable=False)
     detected_at = Column(DateTime(timezone=True), server_default=func.now())
     last_seen = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    tenant_id = Column(String, nullable=False, default="default", index=True)
+    # Risk acceptance: a decision by an administrator, with a reason and an end date. When the date
+    # passes the finding is reopened automatically.
+    risk_reason = Column(Text, nullable=True)
+    risk_accepted_by = Column(String, nullable=True)
+    risk_accepted_at = Column(DateTime(timezone=True), nullable=True)
+    risk_expires_at = Column(DateTime(timezone=True), nullable=True, index=True)
+
+
+class FindingComment(Base):
+    __tablename__ = "finding_comments"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    finding_id = Column(UUID(as_uuid=True), ForeignKey("findings.id", ondelete="CASCADE"), nullable=False, index=True)
+    author = Column(String, nullable=False)
+    body = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    edited_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class AuditLog(Base):
