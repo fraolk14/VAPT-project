@@ -38,7 +38,8 @@ class AssignmentEmailTests(unittest.TestCase):
     def test_body_has_details_fix_and_priority(self):
         subject, body = _build()
         self.assertIn("P2", subject)
-        self.assertIn("OpenSSH user enumeration", subject)
+        self.assertIn("Assigned to alice: OpenSSH user enumeration", subject)
+        self.assertTrue(subject.endswith("[#f-123]"))
         self.assertIn("fix by 2027-01-04", subject)  # detected 2026-12-05 + 30 days
         for text in (
             "Priority:   P2 - High",
@@ -78,6 +79,44 @@ class AssignmentEmailTests(unittest.TestCase):
         _, body = _build(details="x" * 5000)
         self.assertLess(len(body), 4500)
         self.assertIn("...", body)
+
+    def test_same_title_different_findings_get_different_subjects(self):
+        first, _ = _build(finding_id="e0d99a92-aaaa")
+        second, _ = _build(finding_id="047b068c-bbbb")
+        self.assertNotEqual(first, second)
+
+    def test_message_has_display_name_and_own_message_id(self):
+        sent = {}
+
+        class FakeSMTP:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def starttls(self, **k):
+                pass
+
+            def login(self, *a):
+                pass
+
+            def send_message(self, msg):
+                sent["msg"] = msg
+
+        from unittest import mock
+
+        with mock.patch.object(mail.smtplib, "SMTP", FakeSMTP), mock.patch.object(mail, "SMTP_PORT", 587), \
+                mock.patch.object(mail, "EMAIL_FROM", "sender@example.test"), \
+                mock.patch.object(mail, "EMAIL_FROM_NAME", "VAP Notifications"):
+            mail.send_email(to_address="fraolk@example.test", subject="s", body="b")
+        msg = sent["msg"]
+        self.assertEqual(msg["From"], "VAP Notifications <sender@example.test>")
+        self.assertEqual(msg["To"], "fraolk@example.test")
+        self.assertTrue(msg["Message-ID"].endswith("@example.test>"))
 
     def test_missing_remediation_has_fallback(self):
         _, body = _build(remediation=None)

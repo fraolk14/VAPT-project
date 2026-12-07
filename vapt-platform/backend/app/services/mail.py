@@ -5,6 +5,7 @@ import smtplib
 import ssl
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from email.utils import formataddr, make_msgid
 
 
 SMTP_HOST = os.getenv("SMTP_HOST", "mailpit")
@@ -14,6 +15,7 @@ SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
 SMTP_USE_TLS = os.getenv("SMTP_USE_TLS", "false").lower() == "true"
 EMAIL_FROM = os.getenv("EMAIL_FROM", "noreply@vap.local")
 PLATFORM_NAME = os.getenv("PLATFORM_NAME", "VAP")
+EMAIL_FROM_NAME = os.getenv("EMAIL_FROM_NAME", f"{PLATFORM_NAME} Notifications").strip()
 # Used for "open the finding" links in e-mails.
 FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "").strip().rstrip("/")
 
@@ -32,8 +34,11 @@ def send_email(*, to_address: str, subject: str, body: str) -> None:
     if not to_address:
         return
     message = EmailMessage()
-    message["From"] = EMAIL_FROM
+    # A display name makes platform mail recognisable even when EMAIL_FROM is a personal mailbox.
+    message["From"] = formataddr((EMAIL_FROM_NAME, EMAIL_FROM)) if EMAIL_FROM_NAME else EMAIL_FROM
     message["To"] = to_address
+    # Our own Message-ID, so replies and threading never tie unrelated notifications together.
+    message["Message-ID"] = make_msgid(domain=EMAIL_FROM.rpartition("@")[2] or None)
     message["Subject"] = subject
     message.set_content(body)
 
@@ -172,9 +177,13 @@ def build_finding_assignment_email(
         lines += ["", f"Open the finding: {FRONTEND_BASE_URL}/findings/{finding_id}"]
     lines += ["", f"- {PLATFORM_NAME}"]
 
-    subject = f"[{label.split(' ')[0]} {sev.capitalize()}] Assigned to you: {finding_title}"
+    subject = f"[{label.split(' ')[0]} {sev.capitalize()}] Assigned to {username}: {finding_title}"
     if fix_by is not None:
         subject += f" - fix by {fix_by:%Y-%m-%d}"
+    if finding_id:
+        # Unique per finding, so mail clients (including the sender's Sent view) don't merge
+        # separate assignments that share a title into one conversation.
+        subject += f" [#{str(finding_id)[:8]}]"
     return subject, "\n".join(lines) + "\n"
 
 

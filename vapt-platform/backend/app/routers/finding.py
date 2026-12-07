@@ -334,7 +334,13 @@ def update_finding(
             except Exception:
                 pass  # a notification problem must never block the assignment itself
             assigned_user = db.query(User).filter(User.username == payload.assigned_to).first()
-            if assigned_user and assigned_user.email and assigned_user.is_active:
+            # No e-mail for assigning yourself: you already know (matches the in-app notification).
+            if (
+                assigned_user
+                and assigned_user.email
+                and assigned_user.is_active
+                and assigned_user.username != current_user.username
+            ):
                 assignment_email = {"email": assigned_user.email, "username": assigned_user.username}
     if payload.team_name is not None:
         finding.team_name = payload.team_name
