@@ -26,6 +26,34 @@ from app.services.security import enforce_roles, get_current_user, require_analy
 router = APIRouter(prefix="/scans", tags=["Scans"])
 
 
+def _check_scan_secrets(db: Session, *, credential_ids: list[str] | None = None, auth_profile_id: str | None = None,
+                        target: str | None = None) -> None:
+    """The credentials / sign-in profile a scan references must exist, and a web profile must belong
+    to the scanned site (so a scan can never send one site's credentials to another)."""
+    import uuid as _uuid
+
+    from app.models.credential import ScanCredential, WebAuthProfile
+    from app.services.web_auth import same_origin
+
+    for cid in credential_ids or []:
+        try:
+            cred = db.get(ScanCredential, _uuid.UUID(str(cid)))
+        except ValueError:
+            cred = None
+        if not cred or not cred.enabled:
+            raise HTTPException(status_code=400, detail=f"Credential {cid} does not exist or is disabled.")
+    if auth_profile_id:
+        try:
+            profile = db.get(WebAuthProfile, _uuid.UUID(str(auth_profile_id)))
+        except ValueError:
+            profile = None
+        if not profile:
+            raise HTTPException(status_code=400, detail="The selected sign-in profile does not exist.")
+        if target and not same_origin(target, profile.target_origin):
+            raise HTTPException(status_code=400, detail=f"The sign-in profile '{profile.name}' is for "
+                                                        f"{profile.target_origin}, not for this target.")
+
+
 def _audit_launch(db: Session, scan: Scan, user: User) -> None:
     """Who launched what, against which target, under which authorization."""
     meta = scan.engine_metadata or {}
@@ -54,6 +82,10 @@ def create_scan_record(
     scope_meta = {}
     if scan.tool != "mobsf":
         scope_meta = scope_metadata(assert_scan_allowed(db, normalized_target, actor=current_user.username, tool=scan.tool))
+    options = dict(scan.options or {})
+    options.pop("scope", None)  # recorded by the platform, never taken from the request
+    _check_scan_secrets(db, credential_ids=options.get("credential_ids"), auth_profile_id=options.get("auth_profile_id"),
+                        target=normalized_target)
 
     db_scan = Scan(
         scan_name=scan.scan_name,
@@ -62,7 +94,7 @@ def create_scan_record(
         target=normalized_target,
         profile=scan.profile,
         schedule=scan.schedule,
-        engine_metadata={**(scan.options or {}), **scope_meta},
+        engine_metadata={**options, **scope_meta},
         status="queued",
         triggered_by=current_user.id,
     )
@@ -104,6 +136,7 @@ def create_network_scan(
     current_user: User = Depends(get_current_user),
 ):
     decision = assert_scan_allowed(db, payload.target, actor=current_user.username, tool="openvas")
+    _check_scan_secrets(db, credential_ids=payload.credential_ids)
     scan = Scan(
         scan_name=payload.label or f"Network Assessment {payload.target}",
         scan_type="network",
@@ -136,6 +169,7 @@ def create_web_scan(
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     decision = assert_scan_allowed(db, normalized_target, actor=current_user.username, tool="zap")
+    _check_scan_secrets(db, auth_profile_id=payload.auth_profile_id, target=normalized_target)
 
     scan = Scan(
         scan_name=payload.label or f"Web Assessment {normalized_target}",

@@ -557,10 +557,30 @@ def run_direct_network_scan(db: Session, scan: Scan) -> Scan:
             socket_future = pool.submit(_run_socket)
             concurrent.futures.wait([nmap_future, socket_future])
 
+        # ── Authenticated checks (SSH) on hosts where SSH is open ─────────────
+        credential_findings: list[dict[str, Any]] = []
+        credential_results: list[dict[str, Any]] = []
+        credential_ids = list((scan.engine_metadata or {}).get("credential_ids") or [])
+        if credential_ids:
+            ssh_hosts = _ssh_hosts(nmap_findings + socket_findings, scan.target)
+            _update_progress(73, f"🔑 Authenticated checks: signing in to {len(ssh_hosts)} host(s) over SSH…")
+            cred_db = SessionLocal()
+            try:
+                from app.services.credentialed_scan import run_credentialed_checks
+
+                credential_findings, credential_results = run_credentialed_checks(
+                    cred_db, credential_ids, ssh_hosts,
+                    progress=lambda i, n, h: _update_progress(73, f"🔑 Authenticated checks: {h} ({i + 1}/{n})…"),
+                )
+            except Exception as exc:
+                credential_results = [{"error": f"Authenticated checks failed: {exc}"}]
+            finally:
+                cred_db.close()
+
         # ── Correlation phase ─────────────────────────────────────────────────
         _update_progress(75, "⚙️ Correlating findings from both engines…")
 
-        correlated = correlate_network_findings(nmap_findings, socket_findings)
+        correlated = correlate_network_findings(nmap_findings, socket_findings) + credential_findings
         correlation_summary = build_correlation_summary(
             correlated,
             nmap_count=len(nmap_findings),
@@ -595,6 +615,11 @@ def run_direct_network_scan(db: Session, scan: Scan) -> Scan:
                     "correlation": correlation_summary,
                     "nmap_available": nmap_meta.get("nmap_available", False),
                     "scan_depth": "deep",
+                    **({"authenticated_checks": {
+                        "hosts": len(credential_results),
+                        "authenticated": sum(1 for r in credential_results if r.get("authenticated")),
+                        "results": credential_results[:200],
+                    }} if credential_ids else {}),
                 }
                 finish_db.commit()
         finally:
@@ -608,6 +633,21 @@ def run_direct_network_scan(db: Session, scan: Scan) -> Scan:
         db.commit()
         db.refresh(scan)
         return scan
+
+
+def _ssh_hosts(findings: list[dict[str, Any]], target: str) -> list[tuple[str, int]]:
+    """(host, port) pairs where a scan engine saw SSH."""
+    hosts: dict[tuple[str, int], None] = {}
+    for item in findings:
+        port = item.get("port")
+        service = str(item.get("service") or "").lower()
+        if not isinstance(port, int) or port <= 0 or not (port == 22 or "ssh" in service):
+            continue
+        host = str((item.get("metadata") or {}).get("host") or "").strip() or target.split("/")[0]
+        if "/" in host:
+            continue
+        hosts[(host, port)] = None
+    return list(hosts)
 
 
 def _env_seconds(name: str, default: int) -> int:
@@ -1237,7 +1277,62 @@ def _background_openvas_worker(scan_id: str) -> None:
             _active_workers.discard(scan_id)
 
 
+def _prepare_web_auth(db: Session, scan: Scan) -> bool:
+    """Sign in with the scan's web auth profile (if any) and make every engine send the session.
+    Returns False (and fails the scan) when sign-in fails: an unauthenticated scan would look
+    complete while missing everything behind the login."""
+    from app.services import web_auth
+    from app.services import web_pipeline as wp
+
+    try:
+        ctx = web_auth.context_for_scan(db, scan)
+    except web_auth.WebAuthError as exc:
+        _set_scan_state(db, scan, status="failed", error_message=f"Sign-in to the application failed: {exc}")
+        scan.finished_at = datetime.now(timezone.utc)
+        db.commit()
+        _append_audit_log(db, scan, "scan.failed", {"tool": scan.tool, "reason": f"web sign-in failed: {exc}"})
+        return False
+    if ctx is None:
+        wp.set_thread_auth(None)
+        return True
+    wp.set_thread_auth(ctx.headers, ctx.exclude_regex)
+    auth_meta: dict[str, Any] = {"profile": ctx.profile_name, "headers": ctx.header_names()}
+    try:
+        client = ZAPClient()
+        auth_meta["zap_rules"] = client.add_auth_rules(str(scan.id), web_auth.origin_regex(ctx.origin), ctx.headers)
+        for regex in ctx.exclude_regex:
+            client.exclude_from_scan(regex)
+    except Exception as exc:
+        auth_meta["zap_error"] = f"ZAP could not be given the session ({exc}); the other engines are authenticated."
+    scan.engine_metadata = {**(scan.engine_metadata or {}), "auth": auth_meta}
+    db.commit()
+    return True
+
+
+def _cleanup_web_auth(scan_id: str, force: bool = False) -> None:
+    """Remove the scan's ZAP header rules and forget its session once the scan is over."""
+    from app.services import web_auth
+    from app.services import web_pipeline as wp
+
+    wp.set_thread_auth(None)
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_id)
+        if scan is None or (not force and scan.status not in {"completed", "failed", "cancelled"}):
+            return
+        rules = ((scan.engine_metadata or {}).get("auth") or {}).get("zap_rules") or []
+        if rules:
+            try:
+                ZAPClient().remove_auth_rules(rules)
+            except Exception:
+                pass
+        web_auth.forget_scan(scan_id)
+    finally:
+        db.close()
+
+
 def _background_zap_worker(scan_id: str) -> None:
+    auth_ready = False
     try:
         max_polls = int((ZAP_MAX_ACTIVE_MINUTES + 60) * 60 / ZAP_POLL_SECONDS)
         for _ in range(max_polls):
@@ -1251,6 +1346,10 @@ def _background_zap_worker(scan_id: str) -> None:
                 if scan.status == "paused":
                     time.sleep(5)
                     continue
+                if not auth_ready:
+                    if not _prepare_web_auth(db, scan):
+                        return
+                    auth_ready = True
 
                 if not scan.started_at:
                     scan.started_at = datetime.now(timezone.utc)
@@ -1286,6 +1385,7 @@ def _background_zap_worker(scan_id: str) -> None:
     finally:
         with _worker_lock:
             _active_workers.discard(scan_id)
+        _cleanup_web_auth(scan_id)
 
 
 def _background_mobsf_worker(scan_id: str) -> None:
@@ -1466,6 +1566,7 @@ def cancel_scan(db: Session, scan: Scan, actor: str | None = None) -> Scan:
             wp.resume_background_checks(str(scan.id))  # a stopped process must be resumed to die cleanly
             wp.cancel_background_checks(str(scan.id))
             engine.append("web checks cancelled")
+            _cleanup_web_auth(str(scan.id), force=True)
     except Exception as exc:
         engine.append(f"engine stop failed: {exc}")
 

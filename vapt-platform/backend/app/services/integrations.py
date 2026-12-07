@@ -477,6 +477,35 @@ class ZAPClient:
         except Exception:
             pass
 
+    def add_auth_rules(self, key: str, url_regex: str, headers: list[str]) -> list[str]:
+        """Send the given headers on every ZAP request to url_regex (Replacer rules scoped to the
+        scanned site, so concurrent scans of other sites never see them). Returns the rule names."""
+        names = []
+        for index, header in enumerate(headers):
+            name, _, value = header.partition(":")
+            description = f"vap-auth-{key}-{index}"
+            try:
+                self._request("replacer", "action", "removeRule", description=description)
+            except Exception:
+                pass
+            self._request("replacer", "action", "addRule", description=description, enabled="true",
+                          matchType="REQ_HEADER", matchRegex="false", matchString=name.strip(),
+                          replacement=value.strip(), initiators="", url=url_regex)
+            names.append(description)
+        return names
+
+    def remove_auth_rules(self, descriptions: list[str]) -> None:
+        for description in descriptions:
+            try:
+                self._request("replacer", "action", "removeRule", description=description)
+            except Exception:
+                pass
+
+    def exclude_from_scan(self, regex: str) -> None:
+        """Keep the spider and the active scan away from URLs such as logout."""
+        self._request("spider", "action", "excludeFromScan", regex=regex)
+        self._request("ascan", "action", "excludeFromScan", regex=regex)
+
     def pause_spider(self, spider_scan_id: str) -> None:
         self._request("spider", "action", "pause", scanId=spider_scan_id)
 

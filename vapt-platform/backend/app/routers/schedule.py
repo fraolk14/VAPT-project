@@ -9,6 +9,7 @@ from app.models.finding import AuditLog
 from app.models.schedule import ScheduledScan
 from app.models.user import User
 from app.schemas.schedule import SCHEDULABLE_TOOLS, ScheduledScanCreate, ScheduledScanResponse
+from app.routers.scan import _check_scan_secrets
 from app.services.integrations import ZAPClient
 from app.services.scheduler import launch_scheduled_scan, schedule_job
 from app.services.scope import assert_scan_allowed
@@ -63,6 +64,8 @@ def create_schedule(payload: ScheduledScanCreate, db: Session = Depends(get_db),
     enforce_roles(current_user, "admin", "analyst")
     target = _normalized_target(payload)
     assert_scan_allowed(db, target, actor=current_user.username, tool=payload.tool)
+    _check_scan_secrets(db, credential_ids=payload.options.get("credential_ids"),
+                        auth_profile_id=payload.options.get("auth_profile_id"), target=target)
     job = ScheduledScan(
         job_name=payload.job_name.strip(),
         scan_type=SCHEDULABLE_TOOLS[payload.tool],
@@ -89,6 +92,8 @@ def update_schedule(schedule_id: str, payload: ScheduledScanCreate, db: Session 
     job = _get(db, schedule_id)
     target = _normalized_target(payload)
     assert_scan_allowed(db, target, actor=current_user.username, tool=payload.tool)
+    _check_scan_secrets(db, credential_ids=payload.options.get("credential_ids"),
+                        auth_profile_id=payload.options.get("auth_profile_id"), target=target)
     before = {"tool": job.tool, "target": job.target, "cadence_minutes": job.cadence_minutes, "enabled": job.enabled}
     job.job_name = payload.job_name.strip()
     job.tool = payload.tool
