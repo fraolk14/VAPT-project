@@ -57,6 +57,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     dnsutils \
     procps \
     openssl \
+    libcap2-bin \
+    && setcap cap_net_raw+eip /usr/bin/nmap \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=tools /out/bin/ /usr/local/bin/
@@ -76,6 +78,18 @@ RUN pip install --no-cache-dir --default-timeout=120 --retries 10 -r requirement
 
 COPY app ./app
 COPY bin ./bin
+
+# Run as an unprivileged user. nmap gets raw sockets from its file capability (NMAP_PRIVILEGED
+# tells it to use them); app/data (report branding, uploads) is the only writable application
+# path and is a volume in docker-compose.
+RUN groupadd --system --gid 10001 vap \
+    && useradd --system --uid 10001 --gid vap --create-home --home-dir /home/vap --shell /usr/sbin/nologin vap \
+    && mkdir -p /app/app/data/uploads \
+    && chown -R vap:vap /app/app/data /home/vap
+ENV NMAP_PRIVILEGED=1 \
+    HOME=/home/vap \
+    ENV=production
+USER vap
 
 EXPOSE 8000
 

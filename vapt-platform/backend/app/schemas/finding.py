@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class FindingOut(BaseModel):
@@ -41,10 +41,31 @@ class FindingOut(BaseModel):
     detected_at: datetime
     scan_finished_at: Optional[datetime] = None
     last_seen: Optional[datetime] = None
+    risk_reason: Optional[str] = None
+    risk_accepted_by: Optional[str] = None
+    risk_accepted_at: Optional[datetime] = None
+    risk_expires_at: Optional[datetime] = None
+    comment_count: int = 0
 
 
     class Config:
         from_attributes = True
+
+
+FINDING_STATUSES = ("open", "in_progress", "resolved", "false_positive", "risk_accepted")
+FINDING_SEVERITIES = ("critical", "high", "medium", "low", "info")
+VERIFICATION_STATES = ("pending", "scheduled", "verified", "failed")
+MAX_RISK_ACCEPTANCE_DAYS = 365
+
+
+def _pick(value: Optional[str], allowed: tuple[str, ...], aliases: dict[str, str], label: str) -> Optional[str]:
+    if value is None:
+        return None
+    key = value.strip().lower().replace("-", "_").replace(" ", "_")
+    key = aliases.get(key, key)
+    if key not in allowed:
+        raise ValueError(f"{label} must be one of: {', '.join(allowed)}")
+    return key
 
 
 class FindingUpdate(BaseModel):
@@ -55,6 +76,41 @@ class FindingUpdate(BaseModel):
     team_name: Optional[str] = None
     sla_due_at: Optional[datetime] = None
     verification_state: Optional[str] = None
+    # Required when status = risk_accepted
+    risk_reason: Optional[str] = Field(default=None, max_length=4000)
+    risk_expires_at: Optional[datetime] = None
+
+    @field_validator("status")
+    @classmethod
+    def _status(cls, v):
+        return _pick(v, FINDING_STATUSES, {"accepted": "risk_accepted", "accepted_risk": "risk_accepted",
+                                           "fixed": "resolved", "closed": "resolved", "reopened": "open"}, "status")
+
+    @field_validator("severity")
+    @classmethod
+    def _severity(cls, v):
+        return _pick(v, FINDING_SEVERITIES, {"informational": "info", "information": "info", "none": "info"}, "severity")
+
+    @field_validator("verification_state")
+    @classmethod
+    def _verification(cls, v):
+        return _pick(v, VERIFICATION_STATES, {}, "verification_state")
+
+
+class FindingCommentIn(BaseModel):
+    body: str = Field(min_length=1, max_length=8000)
+
+
+class FindingCommentOut(BaseModel):
+    id: UUID
+    finding_id: UUID
+    author: str
+    body: str
+    created_at: datetime
+    edited_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
 
 
 class FalsePositiveRuleOut(BaseModel):

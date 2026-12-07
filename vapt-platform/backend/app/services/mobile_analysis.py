@@ -41,20 +41,57 @@ def ensure_mobile_storage() -> None:
     MOBILE_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def persist_mobile_upload(file_name: str, content: bytes) -> dict[str, Any]:
+class UploadRejected(ValueError):
+    """The uploaded app package was refused; `status` is the HTTP status to answer with."""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+UPLOAD_CHUNK = 1024 * 1024
+
+
+async def save_mobile_upload(upload, max_bytes: int) -> dict[str, Any]:
+    """Stream an uploaded APK/AAB/IPA to disk in 1 MB chunks, hashing as it goes, so a large or
+    oversized upload never sits in memory. The partial file is removed if the upload is refused."""
     ensure_mobile_storage()
+    file_name = upload.filename or ""
     suffix = Path(file_name or "mobile-binary").suffix.lower()
     stored_name = f"{uuid4().hex}{suffix}"
     path = MOBILE_UPLOADS_DIR / stored_name
-    path.write_bytes(content)
-    sha256 = hashlib.sha256(content).hexdigest()
+    partial = path.with_name(stored_name + ".part")
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with partial.open("wb") as out:
+            while True:
+                chunk = await upload.read(UPLOAD_CHUNK)
+                if not chunk:
+                    break
+                if size == 0 and not chunk.startswith(b"PK"):
+                    # APK, AAB and IPA files are all ZIP archives.
+                    raise UploadRejected(400, "That file isn't a valid app package. APK, AAB and IPA files are ZIP "
+                                              "archives; check that the upload isn't corrupted or renamed.")
+                size += len(chunk)
+                if size > max_bytes:
+                    raise UploadRejected(413, f"The app package is larger than the {max_bytes // (1024 * 1024)} MB limit.")
+                digest.update(chunk)
+                out.write(chunk)
+        if size == 0:
+            raise UploadRejected(400, "The uploaded file is empty.")
+        partial.replace(path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
     platform = "android" if suffix in {".apk", ".aab"} else "ios" if suffix == ".ipa" else "mobile"
     return {
         "original_file_name": file_name,
         "stored_file_path": str(path),
         "stored_file_name": stored_name,
-        "sha256": sha256,
-        "file_size": len(content),
+        "sha256": digest.hexdigest(),
+        "file_size": size,
         "platform": platform,
     }
 

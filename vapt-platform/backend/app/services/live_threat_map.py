@@ -110,10 +110,9 @@ def home_location() -> dict:
         cached = _cache.get("home")
         if cached and time.time() - cached[0] < GEO_TTL_SECONDS:
             return cached[1]
-        try:
-            ip = requests.get("https://api.ipify.org?format=json", timeout=8).json().get("ip", "")
-        except Exception:
-            ip = ""
+        from app.services.public_ip import public_ip
+
+        ip = public_ip(timeout=8)
     geo = geolocate([ip]).get(ip) if ip else None
     home = {"label": "Your network", "country": geo["country"], "cc": geo["cc"], "city": geo["city"], "lat": geo["lat"], "lon": geo["lon"]} if geo else None
     _cache["home"] = (time.time(), home)

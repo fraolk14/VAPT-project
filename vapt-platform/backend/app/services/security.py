@@ -131,6 +131,8 @@ def get_auth_policy(db: Session) -> AuthPolicy | None:
 
 def ensure_account_not_locked(user: User) -> None:
     locked_until = user.locked_until
+    if locked_until is not None and locked_until.tzinfo is None:
+        locked_until = locked_until.replace(tzinfo=timezone.utc)
     if locked_until and locked_until > datetime.now(timezone.utc):
         raise HTTPException(status_code=423, detail="Account temporarily locked due to repeated failed sign-in attempts")
 
@@ -225,10 +227,20 @@ def get_current_user(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     db: Session = Depends(get_db),
 ) -> User:
-    """Resolve the caller from a JWT access token or a platform API key.
+    """Resolve the caller from a JWT access token or a platform API key, then scope the request's
+    database session to the caller's tenant (services/tenancy.py).
 
     API keys are accepted as `Authorization: Bearer vapt_...` or `X-API-Key: vapt_...`.
     """
+    from app.services import tenancy
+
+    user = _resolve_user(request, token, x_api_key, db)
+    tenancy.bind_request(db, user, request.headers.get("X-Tenant-ID"))
+    tenancy.tenant_gate(request, user)
+    return user
+
+
+def _resolve_user(request: Request, token: str | None, x_api_key: str | None, db: Session) -> User:
     api_key = None
     if isinstance(x_api_key, str) and x_api_key.strip():
         api_key = x_api_key.strip()

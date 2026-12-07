@@ -23,7 +23,8 @@ def default_tenant(db: Session) -> Tenant | None:
 
 
 def create_tenant(db: Session, name: str, slug: str, settings: dict) -> Tenant:
-    tenant = Tenant(name=name, slug=slug, settings=settings, is_default=False, status="active")
+    # The slug is the tenant id that every tenant-owned row carries.
+    tenant = Tenant(id=slug, name=name.strip(), slug=slug, settings=settings, is_default=False, status="active")
     db.add(tenant)
     db.commit()
     db.refresh(tenant)

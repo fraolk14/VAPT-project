@@ -5,10 +5,10 @@ from pydantic import BaseModel, Field
 
 
 class PluginCreate(BaseModel):
-    name: str
-    plugin_type: str
-    version: str = "1.0.0"
-    entrypoint: str
+    name: str = Field(min_length=1, max_length=200)
+    plugin_type: str = "http_check"
+    version: str = Field(default="1.0.0", max_length=40)
+    entrypoint: str = "http_check"
     capabilities: list[str] = Field(default_factory=list)
     config: dict = Field(default_factory=dict)
 
@@ -85,6 +85,7 @@ class DevSecOpsEventResponse(BaseModel):
     status: str
     summary: str | None = None
     payload: dict = Field(default_factory=dict)
+    gate: dict | None = None
     created_at: datetime
 
     class Config:

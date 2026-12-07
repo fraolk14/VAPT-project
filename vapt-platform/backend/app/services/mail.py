@@ -76,17 +76,46 @@ def _footer() -> str:
     return f"Sent automatically by {PLATFORM_NAME}. Please don't reply to this e-mail."
 
 
-def send_welcome_email(*, email: str, username: str, role: str, temporary_password: str) -> None:
+def password_setup_url(ticket: str) -> str | None:
+    return f"{FRONTEND_BASE_URL}/login?setup={ticket}" if FRONTEND_BASE_URL else None
+
+
+def send_welcome_email(*, email: str, username: str, role: str, setup_ticket: str | None = None, hours: int = 48) -> None:
+    """Account-created e-mail. It never contains a password: the user sets their own with a one-time link."""
+    link = password_setup_url(setup_ticket) if setup_ticket else None
+    if link:
+        next_step = f"Choose your password with the button below. The link works once and expires in {hours} hours."
+    else:
+        next_step = "Your administrator will give you a temporary password. You will be asked to change it when you first sign in."
     doc = EmailDoc(
         title=f"Your {PLATFORM_NAME} account is ready",
         greeting=f"Hello {username},",
         intro=f"An account has been created for you on {PLATFORM_NAME}.",
-        fields=[("Username", username), ("Role", role), ("Temporary password", temporary_password)],
-        sections=[Section("Next step", "Sign in and change this temporary password straight away.")],
-        action=("Sign in", FRONTEND_BASE_URL) if FRONTEND_BASE_URL else None,
+        fields=[("Username", username), ("Role", role)],
+        sections=[Section("Next step", next_step)],
+        action=("Set your password", link) if link else (("Sign in", FRONTEND_BASE_URL) if FRONTEND_BASE_URL else None),
         footer=_footer(),
     )
     send_doc(to_address=email, subject=f"{PLATFORM_NAME} account created", doc=doc)
+
+
+def _duration(minutes: int) -> str:
+    return f"{minutes // 60} hours" if minutes >= 120 else f"{minutes} minutes"
+
+
+def send_password_reset_email(*, email: str, username: str, setup_ticket: str, minutes: int, by_admin: bool = False) -> None:
+    link = password_setup_url(setup_ticket)
+    who = "An administrator reset" if by_admin else "Someone asked to reset"
+    doc = EmailDoc(
+        title="Reset your password",
+        greeting=f"Hello {username},",
+        intro=f"{who} the password of your {PLATFORM_NAME} account. "
+              f"Choose a new one with the link below. It works once and expires in {_duration(minutes)}.",
+        sections=[Section("Didn't ask for this?", "Ignore this e-mail. Your password stays the same.")],
+        action=("Choose a new password", link) if link else None,
+        footer=_footer(),
+    )
+    send_doc(to_address=email, subject=f"{PLATFORM_NAME} password reset", doc=doc)
 
 
 # Priority shown to the assignee, derived from severity. Days match the default remediation

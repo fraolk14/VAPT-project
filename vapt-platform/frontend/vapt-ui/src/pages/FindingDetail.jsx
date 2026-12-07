@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import api from "../api/client";
+import FindingWorkflow from "../components/FindingWorkflow";
 import { Workspace } from "./AIRemediation";
 import "../commandcenter.css";
 import "../scans.css";
@@ -10,8 +11,9 @@ import "../misconfig.css";
 import "../ops.css";
 import "../airem.css";
 
-/** One finding: facts, evidence, guidance and analysis (the same workspace AI Remediation uses). */
-export default function FindingDetail() {
+/** One finding: workflow (status, risk acceptance, tickets, discussion), then facts, evidence,
+ * guidance and analysis (the same workspace AI Remediation uses). */
+export default function FindingDetail({ user }) {
   const { findingId } = useParams();
   const [aiReady, setAiReady] = useState(false);
 
@@ -30,7 +32,8 @@ export default function FindingDetail() {
           <Link className="cc-btn" to="/findings">Back to Findings</Link>
         </div>
       </header>
-      <section className="cc-panel ai-detail" aria-label="Finding detail">
+      <FindingWorkflow key={`wf-${findingId}`} findingId={findingId} user={user} />
+      <section className="cc-panel ai-detail" aria-label="Finding detail" style={{ marginTop: 16 }}>
         <Workspace key={findingId} findingId={findingId} aiReady={aiReady} />
       </section>
     </div>

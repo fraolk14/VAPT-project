@@ -51,6 +51,9 @@ def _mock_results(scan: Scan) -> list[dict[str, Any]]:
 
 
 def create_scan(db: Session, scan: Scan) -> Scan:
+    label = str((scan.engine_metadata or {}).get("node_label") or "").strip()
+    if label and not scan.node_label:
+        scan.node_label = label[:60]
     db.add(scan)
     db.commit()
     db.refresh(scan)
@@ -74,14 +77,16 @@ def _set_scan_state(
     db.refresh(scan)
 
 
-def _append_audit_log(db: Session, scan: Scan, action: str, details: dict[str, Any] | None = None) -> None:
+def _append_audit_log(db: Session, scan: Scan, action: str, details: dict[str, Any] | None = None,
+                      actor: str | None = None) -> None:
     db.add(
         AuditLog(
-            actor=scan.triggered_by or "system",
+            actor=actor or scan.triggered_by or "system",
             action=action,
             resource_type="scan",
             resource_id=str(scan.id),
             details=details or {"tool": scan.tool, "target": scan.target},
+            tenant_id=scan.tenant_id or "default",
         )
     )
     db.commit()
@@ -273,16 +278,43 @@ def _upsert_asset_from_finding(db: Session, scan: Scan, item: dict[str, Any], me
     return asset
 
 
+def _scope_to_scan(db: Session, scan: Scan) -> None:
+    """Worker sessions see and create only the scan's tenant's data (assets, triage, scope)."""
+    from app.services.tenancy import DEFAULT_TENANT, scope_session
+
+    scope_session(db, scan.tenant_id or DEFAULT_TENANT)
+
+
 def _store_findings(db: Session, scan: Scan, normalized_findings: list[dict[str, Any]]) -> None:
+    from app.services.tenancy import scoped_to
+
+    with scoped_to(db, scan.tenant_id):
+        try:
+            from app.services.plugins import run_scan_hooks
+
+            normalized_findings = run_scan_hooks(db, scan, list(normalized_findings or []))
+        except Exception as exc:  # plugins must never cost the scan its results
+            import logging
+
+            logging.getLogger(__name__).warning("Plugins skipped for scan %s: %s", scan.id, exc)
+        _store_findings_scoped(db, scan, normalized_findings)
+
+
+def _store_findings_scoped(db: Session, scan: Scan, normalized_findings: list[dict[str, Any]]) -> None:
     if not normalized_findings:
         return
 
+    from app.services.finding_workflow import deletion_key
+
     rules = db.query(FalsePositiveRule).filter(FalsePositiveRule.enabled.is_(True)).all()
     correlated_findings = [correlate_finding(item, db=db) for item in normalized_findings]
+    deleted_keys = set((scan.engine_metadata or {}).get("deleted_finding_keys", []))
 
     for item in correlated_findings:
         status = "open"
         metadata = item.get("metadata", {})
+        if deleted_keys and deletion_key(item["title"], item["port"], item["protocol"], metadata) in deleted_keys:
+            continue  # deleted by an analyst; re-processing this scan must not bring it back
         for rule in rules:
             title_match = rule.title_pattern.lower() in item["title"].lower()
             cve_match = not rule.cve_id or rule.cve_id == item.get("cve_id")
@@ -328,9 +360,25 @@ def _store_findings(db: Session, scan: Scan, normalized_findings: list[dict[str,
             existing.status = status
 
         else:
+            carried: dict[str, Any] = {}
+            if status == "open":
+                from app.services.finding_workflow import inherited_triage
+
+                inherited = inherited_triage(db, asset_id=asset.id if asset else None, title=item["title"],
+                                             port=item["port"], protocol=item["protocol"], metadata=metadata)
+                if inherited:
+                    status = inherited.pop("status")
+                    source_finding = inherited.pop("from_finding")
+                    carried = inherited
+                    triage = {**metadata.get("triage", {}), "carried_from": source_finding}
+                    if status == "false_positive":
+                        triage["mark_false_positive"] = True
+                    metadata = {**metadata, "triage": triage}
             db.add(
                 Finding(
+                    **carried,
                     scan_id=scan.id,
+                    tenant_id=scan.tenant_id or "default",
                     asset_id=asset.id if asset else None,
                     title=item["title"],
                     category=item["category"],
@@ -426,29 +474,6 @@ def run_mock_scan(db: Session, scan: Scan) -> Scan:
     return scan
 
 
-def launch_openvas_scan(db: Session, scan: Scan) -> Scan:
-    client = OpenVASClient()
-    metadata = client.launch_scan(scan.target, scan.profile)
-
-    scan.status = "queued"
-    scan.started_at = datetime.now(timezone.utc)
-    scan.progress = "0"
-    scan.error_message = None
-    scan.engine_metadata = {**scan.engine_metadata, **metadata}
-    db.add(
-        AuditLog(
-            actor=scan.triggered_by or "system",
-            action="scan.launch",
-            resource_type="scan",
-            resource_id=str(scan.id),
-            details={"tool": scan.tool, "target": scan.target, "remote_task_id": metadata["remote_task_id"]},
-        )
-    )
-    db.commit()
-    db.refresh(scan)
-    return refresh_openvas_scan(db, scan)
-
-
 def run_direct_network_scan(db: Session, scan: Scan) -> Scan:
     """
     Dual-engine network scan:
@@ -535,10 +560,30 @@ def run_direct_network_scan(db: Session, scan: Scan) -> Scan:
             socket_future = pool.submit(_run_socket)
             concurrent.futures.wait([nmap_future, socket_future])
 
+        # ── Authenticated checks (SSH) on hosts where SSH is open ─────────────
+        credential_findings: list[dict[str, Any]] = []
+        credential_results: list[dict[str, Any]] = []
+        credential_ids = list((scan.engine_metadata or {}).get("credential_ids") or [])
+        if credential_ids:
+            ssh_hosts = _ssh_hosts(nmap_findings + socket_findings, scan.target)
+            _update_progress(73, f"🔑 Authenticated checks: signing in to {len(ssh_hosts)} host(s) over SSH…")
+            cred_db = SessionLocal()
+            try:
+                from app.services.credentialed_scan import run_credentialed_checks
+
+                credential_findings, credential_results = run_credentialed_checks(
+                    cred_db, credential_ids, ssh_hosts,
+                    progress=lambda i, n, h: _update_progress(73, f"🔑 Authenticated checks: {h} ({i + 1}/{n})…"),
+                )
+            except Exception as exc:
+                credential_results = [{"error": f"Authenticated checks failed: {exc}"}]
+            finally:
+                cred_db.close()
+
         # ── Correlation phase ─────────────────────────────────────────────────
         _update_progress(75, "⚙️ Correlating findings from both engines…")
 
-        correlated = correlate_network_findings(nmap_findings, socket_findings)
+        correlated = correlate_network_findings(nmap_findings, socket_findings) + credential_findings
         correlation_summary = build_correlation_summary(
             correlated,
             nmap_count=len(nmap_findings),
@@ -573,6 +618,11 @@ def run_direct_network_scan(db: Session, scan: Scan) -> Scan:
                     "correlation": correlation_summary,
                     "nmap_available": nmap_meta.get("nmap_available", False),
                     "scan_depth": "deep",
+                    **({"authenticated_checks": {
+                        "hosts": len(credential_results),
+                        "authenticated": sum(1 for r in credential_results if r.get("authenticated")),
+                        "results": credential_results[:200],
+                    }} if credential_ids else {}),
                 }
                 finish_db.commit()
         finally:
@@ -586,6 +636,21 @@ def run_direct_network_scan(db: Session, scan: Scan) -> Scan:
         db.commit()
         db.refresh(scan)
         return scan
+
+
+def _ssh_hosts(findings: list[dict[str, Any]], target: str) -> list[tuple[str, int]]:
+    """(host, port) pairs where a scan engine saw SSH."""
+    hosts: dict[tuple[str, int], None] = {}
+    for item in findings:
+        port = item.get("port")
+        service = str(item.get("service") or "").lower()
+        if not isinstance(port, int) or port <= 0 or not (port == 22 or "ssh" in service):
+            continue
+        host = str((item.get("metadata") or {}).get("host") or "").strip() or target.split("/")[0]
+        if "/" in host:
+            continue
+        hosts[(host, port)] = None
+    return list(hosts)
 
 
 def _env_seconds(name: str, default: int) -> int:
@@ -1173,8 +1238,9 @@ def _background_openvas_worker(scan_id: str) -> None:
             db = SessionLocal()
             try:
                 scan = db.get(Scan, scan_id)
-                if not scan:
+                if not scan or _lost_claim(scan):
                     return
+                _scope_to_scan(db, scan)
 
                 report_retry_pending = bool((scan.engine_metadata or {}).get("report_retry_pending"))
                 if scan.status in {"failed", "cancelled"}:
@@ -1215,20 +1281,128 @@ def _background_openvas_worker(scan_id: str) -> None:
             _active_workers.discard(scan_id)
 
 
+def _lost_claim(scan: Scan) -> bool:
+    from app.services import scan_queue
+
+    if scan_queue.lost_claim(scan):
+        print(f"[orchestrator] Scan {scan.id} is now held by {scan.claimed_by}; stopping the local worker.", flush=True)
+        return True
+    return False
+
+
+_paused_local: set[str] = set()
+
+
+def _local_web_checks(scan_id: str, action: str) -> None:
+    """Pause/resume the web check processes of a scan running on this node. pause_scan() does this
+    directly when the request lands on the same process; on a dedicated node the worker does it when
+    it sees the new status."""
+    if (action == "pause") == (scan_id in _paused_local):
+        return
+    from app.services import web_pipeline as wp
+
+    try:
+        getattr(wp, f"{action}_background_checks")(scan_id)
+    except Exception as exc:
+        print(f"[orchestrator] Could not {action} web checks of {scan_id}: {exc}", flush=True)
+    if action == "pause":
+        _paused_local.add(scan_id)
+    else:
+        _paused_local.discard(scan_id)
+
+
+def _stop_local_checks_if_cancelled(scan_id: str) -> None:
+    _paused_local.discard(scan_id)
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_id)
+        if scan is not None and scan.status == "cancelled":
+            from app.services import web_pipeline as wp
+
+            wp.resume_background_checks(scan_id)
+            wp.cancel_background_checks(scan_id)
+    except Exception as exc:
+        print(f"[orchestrator] Could not stop web checks of {scan_id}: {exc}", flush=True)
+    finally:
+        db.close()
+
+
+def _prepare_web_auth(db: Session, scan: Scan) -> bool:
+    """Sign in with the scan's web auth profile (if any) and make every engine send the session.
+    Returns False (and fails the scan) when sign-in fails: an unauthenticated scan would look
+    complete while missing everything behind the login."""
+    from app.services import web_auth
+    from app.services import web_pipeline as wp
+
+    try:
+        ctx = web_auth.context_for_scan(db, scan)
+    except web_auth.WebAuthError as exc:
+        _set_scan_state(db, scan, status="failed", error_message=f"Sign-in to the application failed: {exc}")
+        scan.finished_at = datetime.now(timezone.utc)
+        db.commit()
+        _append_audit_log(db, scan, "scan.failed", {"tool": scan.tool, "reason": f"web sign-in failed: {exc}"})
+        return False
+    if ctx is None:
+        wp.set_thread_auth(None)
+        return True
+    wp.set_thread_auth(ctx.headers, ctx.exclude_regex)
+    auth_meta: dict[str, Any] = {"profile": ctx.profile_name, "headers": ctx.header_names()}
+    try:
+        client = ZAPClient()
+        auth_meta["zap_rules"] = client.add_auth_rules(str(scan.id), web_auth.origin_regex(ctx.origin), ctx.headers)
+        for regex in ctx.exclude_regex:
+            client.exclude_from_scan(regex)
+    except Exception as exc:
+        auth_meta["zap_error"] = f"ZAP could not be given the session ({exc}); the other engines are authenticated."
+    scan.engine_metadata = {**(scan.engine_metadata or {}), "auth": auth_meta}
+    db.commit()
+    return True
+
+
+def _cleanup_web_auth(scan_id: str, force: bool = False) -> None:
+    """Remove the scan's ZAP header rules and forget its session once the scan is over."""
+    from app.services import web_auth
+    from app.services import web_pipeline as wp
+
+    wp.set_thread_auth(None)
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_id)
+        if scan is None or (not force and scan.status not in {"completed", "failed", "cancelled"}):
+            return
+        rules = ((scan.engine_metadata or {}).get("auth") or {}).get("zap_rules") or []
+        if rules:
+            try:
+                ZAPClient().remove_auth_rules(rules)
+            except Exception:
+                pass
+        web_auth.forget_scan(scan_id)
+    finally:
+        db.close()
+
+
 def _background_zap_worker(scan_id: str) -> None:
+    auth_ready = False
     try:
         max_polls = int((ZAP_MAX_ACTIVE_MINUTES + 60) * 60 / ZAP_POLL_SECONDS)
         for _ in range(max_polls):
             db = SessionLocal()
             try:
                 scan = db.get(Scan, scan_id)
-                if not scan:
+                if not scan or _lost_claim(scan):
                     return
+                _scope_to_scan(db, scan)
                 if scan.status in {"completed", "failed", "cancelled"}:
                     return
                 if scan.status == "paused":
+                    _local_web_checks(scan_id, "pause")
                     time.sleep(5)
                     continue
+                _local_web_checks(scan_id, "resume")
+                if not auth_ready:
+                    if not _prepare_web_auth(db, scan):
+                        return
+                    auth_ready = True
 
                 if not scan.started_at:
                     scan.started_at = datetime.now(timezone.utc)
@@ -1264,6 +1438,8 @@ def _background_zap_worker(scan_id: str) -> None:
     finally:
         with _worker_lock:
             _active_workers.discard(scan_id)
+        _stop_local_checks_if_cancelled(scan_id)
+        _cleanup_web_auth(scan_id)
 
 
 def _background_mobsf_worker(scan_id: str) -> None:
@@ -1272,8 +1448,9 @@ def _background_mobsf_worker(scan_id: str) -> None:
             db = SessionLocal()
             try:
                 scan = db.get(Scan, scan_id)
-                if not scan:
+                if not scan or _lost_claim(scan):
                     return
+                _scope_to_scan(db, scan)
                 if scan.status in {"completed", "failed", "cancelled"}:
                     return
                 if scan.status == "paused":
@@ -1318,49 +1495,67 @@ def _background_mobsf_worker(scan_id: str) -> None:
 
 
 def enqueue_openvas_scan(scan_id: str) -> None:
-    with _worker_lock:
-        if scan_id in _active_workers:
-            return
-        _active_workers.add(scan_id)
+    """The scan is already stored as queued/waiting: wake this process's scanner node so it claims
+    it now. Dedicated scanner nodes find it at their next poll (services/scan_queue.py)."""
+    from app.services import scan_queue
 
-    worker = threading.Thread(
-        target=_background_openvas_worker,
-        args=(scan_id,),
-        daemon=True,
-        name=f"openvas-scan-{scan_id}",
-    )
-    worker.start()
+    scan_queue.nudge()
 
 
 def enqueue_mobsf_scan(scan_id: str) -> None:
-    with _worker_lock:
-        if scan_id in _active_workers:
-            return
-        _active_workers.add(scan_id)
+    """The scan is already stored as queued/waiting: wake this process's scanner node so it claims
+    it now. Dedicated scanner nodes find it at their next poll (services/scan_queue.py)."""
+    from app.services import scan_queue
 
-    worker = threading.Thread(
-        target=_background_mobsf_worker,
-        args=(scan_id,),
-        daemon=True,
-        name=f"mobsf-scan-{scan_id}",
-    )
-    worker.start()
+    scan_queue.nudge()
 
 
-def pause_scan(db: Session, scan: Scan) -> Scan:
+def _engine_control(scan: Scan, action: str) -> list[str]:
+    """Pause or resume the scan engines themselves, not just the platform's status."""
+    meta = scan.engine_metadata or {}
+    done: list[str] = []
+    try:
+        if scan.tool == "zap":
+            client = ZAPClient()
+            if meta.get("active_scan_id") not in (None, ""):
+                getattr(client, f"{action}_active_scan")(str(meta["active_scan_id"]))
+                done.append(f"zap active scan {action}d")
+            elif meta.get("spider_scan_id") not in (None, ""):
+                getattr(client, f"{action}_spider")(str(meta["spider_scan_id"]))
+                done.append(f"zap spider {action}d")
+            from app.services import web_pipeline as wp
+
+            count = getattr(wp, f"{action}_background_checks")(str(scan.id))
+            if count:
+                done.append(f"{count} web check process(es) {action}d")
+        elif scan.tool in {"openvas", "nmap"} and meta.get("remote_task_id"):
+            client = OpenVASClient()
+            if action == "pause":
+                client.stop_task(str(meta["remote_task_id"]))
+                done.append("openvas task stopped")
+            else:
+                client.resume_task(str(meta["remote_task_id"]))
+                done.append("openvas task resumed")
+    except Exception as exc:  # the status change still applies; record what the engine said
+        done.append(f"engine {action} failed: {exc}")
+    return done
+
+
+def pause_scan(db: Session, scan: Scan, actor: str | None = None) -> Scan:
     if scan.status in {"completed", "failed", "cancelled"}:
         return scan
+    engine = _engine_control(scan, "pause")
     _set_scan_state(
         db,
         scan,
         status="paused",
         error_message="Assessment paused. Resume when you are ready to continue.",
     )
-    _append_audit_log(db, scan, "scan.pause")
+    _append_audit_log(db, scan, "scan.pause", {"tool": scan.tool, "target": scan.target, "engine": engine}, actor=actor)
     return scan
 
 
-def resume_scan(db: Session, scan: Scan) -> Scan:
+def resume_scan(db: Session, scan: Scan, actor: str | None = None) -> Scan:
     if scan.status != "paused":
         return scan
 
@@ -1373,13 +1568,14 @@ def resume_scan(db: Session, scan: Scan) -> Scan:
         message = None if remote_task_id else "Mobile engine resumed. Analysis running in background."
     else:
         message = None if remote_task_id else "Network engine resumed. Dual-engine scan running in background."
+    engine = _engine_control(scan, "resume")
+    scan.attempts = 0
+    scan.engine_metadata = {**(scan.engine_metadata or {}), "resumed_at": datetime.now(timezone.utc).isoformat()}
     _set_scan_state(db, scan, status=next_status, error_message=message)
-    _append_audit_log(db, scan, "scan.resume")
+    _append_audit_log(db, scan, "scan.resume", {"tool": scan.tool, "target": scan.target, "engine": engine}, actor=actor)
 
-    # Clear active worker lock if stuck so thread can launch cleanly
-    with _worker_lock:
-        _active_workers.discard(str(scan.id))
-
+    # A worker that is still alive (sleeping while paused) picks the scan up again. Otherwise the scan
+    # queue hands it to a scanner node (the enqueue calls only wake the local node).
     if scan.tool in {"openvas", "nmap"}:
         enqueue_openvas_scan(str(scan.id))
     elif scan.tool == "zap":
@@ -1389,13 +1585,33 @@ def resume_scan(db: Session, scan: Scan) -> Scan:
     return scan
 
 
-def cancel_scan(db: Session, scan: Scan) -> Scan:
+def cancel_scan(db: Session, scan: Scan, actor: str | None = None) -> Scan:
     if scan.status in {"completed", "failed", "cancelled"}:
         return scan
 
-    remote_task_id = (scan.engine_metadata or {}).get("remote_task_id")
-    if scan.tool == "openvas" and remote_task_id:
-        OpenVASClient().stop_task(str(remote_task_id))
+    metadata = scan.engine_metadata or {}
+    remote_task_id = metadata.get("remote_task_id")
+    engine: list[str] = []
+    try:
+        if scan.tool == "openvas" and remote_task_id:
+            OpenVASClient().stop_task(str(remote_task_id))
+            engine.append("openvas task stopped")
+        elif scan.tool == "zap":
+            client = ZAPClient()
+            if metadata.get("active_scan_id") not in (None, ""):
+                client.stop_active_scan(str(metadata["active_scan_id"]))
+                engine.append("zap active scan stopped")
+            if metadata.get("spider_scan_id") not in (None, ""):
+                client.stop_spider(str(metadata["spider_scan_id"]))
+                engine.append("zap spider stopped")
+            from app.services import web_pipeline as wp
+
+            wp.resume_background_checks(str(scan.id))  # a stopped process must be resumed to die cleanly
+            wp.cancel_background_checks(str(scan.id))
+            engine.append("web checks cancelled")
+            _cleanup_web_auth(str(scan.id), force=True)
+    except Exception as exc:
+        engine.append(f"engine stop failed: {exc}")
 
     _set_scan_state(
         db,
@@ -1406,64 +1622,37 @@ def cancel_scan(db: Session, scan: Scan) -> Scan:
     scan.finished_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(scan)
-    _append_audit_log(db, scan, "scan.cancel")
+    _append_audit_log(db, scan, "scan.cancel", {"tool": scan.tool, "target": scan.target, "engine": engine}, actor=actor)
     return scan
 
 
 def enqueue_zap_scan(scan_id: str) -> None:
+    """The scan is already stored as queued/waiting: wake this process's scanner node so it claims
+    it now. Dedicated scanner nodes find it at their next poll (services/scan_queue.py)."""
+    from app.services import scan_queue
+
+    scan_queue.nudge()
+
+
+_WORKERS = {"openvas": "_background_openvas_worker", "zap": "_background_zap_worker",
+            "mobsf": "_background_mobsf_worker"}
+
+
+def _run_claimed(worker, scan_id: str) -> None:
+    try:
+        worker(scan_id)
+    finally:
+        from app.services import scan_queue
+
+        scan_queue.release(scan_id)
+
+
+def start_worker(tool: str, scan_id: str) -> bool:
+    """Run a claimed scan in a background thread of this process. False if one already runs it."""
+    worker = globals()[_WORKERS[tool]]
     with _worker_lock:
         if scan_id in _active_workers:
-            return
+            return False
         _active_workers.add(scan_id)
-
-    worker = threading.Thread(
-        target=_background_zap_worker,
-        args=(scan_id,),
-        daemon=True,
-        name=f"zap-scan-{scan_id}",
-    )
-    worker.start()
-
-
-RESUME_MAX_AGE_HOURS = int(os.getenv("RESUME_MAX_AGE_HOURS", "6"))
-
-
-def resume_inflight_scans() -> int:
-    """Re-attach background workers to scans left in flight by an API restart (e.g. a deploy).
-
-    Without this, scans that were running when the container restarted stay "running" forever.
-    """
-    db = SessionLocal()
-    try:
-        inflight = (
-            db.query(Scan)
-            .filter(Scan.status.in_(["waiting", "queued", "running"]))
-            .all()
-        )
-        resumed = 0
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=RESUME_MAX_AGE_HOURS)
-        for scan in inflight:
-            created = scan.created_at
-            if created is not None and created.tzinfo is None:
-                created = created.replace(tzinfo=timezone.utc)
-            if created is None or created < cutoff:
-                # Too old to resume safely (it may target a host that is no longer authorized).
-                scan.status = "failed"
-                scan.error_message = "Interrupted by a platform restart and not resumed (older than the resume window). Re-run it if still needed."
-                db.commit()
-                continue
-            tool = (scan.tool or "").lower()
-            if tool == "zap":
-                enqueue_zap_scan(str(scan.id))
-            elif tool == "mobsf":
-                enqueue_mobsf_scan(str(scan.id))
-            elif tool == "openvas":
-                enqueue_openvas_scan(str(scan.id))
-            else:
-                continue
-            resumed += 1
-        if resumed:
-            print(f"[orchestrator] Resumed {resumed} in-flight scan(s) after restart.", flush=True)
-        return resumed
-    finally:
-        db.close()
+    threading.Thread(target=_run_claimed, args=(worker, scan_id), daemon=True, name=f"{tool}-scan-{scan_id}").start()
+    return True

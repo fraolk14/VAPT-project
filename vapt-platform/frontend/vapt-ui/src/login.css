@@ -351,3 +351,51 @@
 @media (prefers-reduced-motion: reduce) {
   .lg-loading span::before { animation: none; }
 }
+
+/* Sign-in steps: set-up link, reset, forced password change, MFA enrolment. */
+.lg-ok {
+  margin: 0 0 16px;
+  padding: 10px 12px;
+  border: 1px solid rgba(61, 220, 151, 0.4);
+  border-radius: 8px;
+  background: rgba(61, 220, 151, 0.08);
+  color: #9ff0c9;
+  font-size: 14px;
+}
+
+.lg-qr {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  margin: 4px 0 16px;
+}
+
+.lg-qr img {
+  width: 184px;
+  height: 184px;
+  padding: 8px;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.lg-qr code {
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 13px;
+  letter-spacing: 0.12em;
+  word-break: break-all;
+  text-align: center;
+  color: #cfe3ff;
+}
+
+.lg-rules {
+  margin: -6px 0 14px;
+  color: #8ea3bd;
+  font-size: 12px;
+}
+
+.lg-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+}

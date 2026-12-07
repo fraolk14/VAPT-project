@@ -238,6 +238,15 @@ class OpenVASClient:
         except GvmError:
             return
 
+    def resume_task(self, task_id: str) -> None:
+        """Continue a stopped task where it left off (GMP resume_task)."""
+        with self._gmp() as gmp:
+            resume = getattr(gmp, "resume_task", None)
+            if callable(resume):
+                resume(task_id=task_id)
+            else:
+                gmp.start_task(task_id=task_id)
+
     def get_report_results(self, report_id: str, task_id: str | None = None) -> list[dict[str, Any]]:
         with self._gmp() as gmp:
             if task_id:
@@ -467,6 +476,47 @@ class ZAPClient:
             self._request("spider", "action", "stop", scanId=spider_scan_id)
         except Exception:
             pass
+
+    def add_auth_rules(self, key: str, url_regex: str, headers: list[str]) -> list[str]:
+        """Send the given headers on every ZAP request to url_regex (Replacer rules scoped to the
+        scanned site, so concurrent scans of other sites never see them). Returns the rule names."""
+        names = []
+        for index, header in enumerate(headers):
+            name, _, value = header.partition(":")
+            description = f"vap-auth-{key}-{index}"
+            try:
+                self._request("replacer", "action", "removeRule", description=description)
+            except Exception:
+                pass
+            self._request("replacer", "action", "addRule", description=description, enabled="true",
+                          matchType="REQ_HEADER", matchRegex="false", matchString=name.strip(),
+                          replacement=value.strip(), initiators="", url=url_regex)
+            names.append(description)
+        return names
+
+    def remove_auth_rules(self, descriptions: list[str]) -> None:
+        for description in descriptions:
+            try:
+                self._request("replacer", "action", "removeRule", description=description)
+            except Exception:
+                pass
+
+    def exclude_from_scan(self, regex: str) -> None:
+        """Keep the spider and the active scan away from URLs such as logout."""
+        self._request("spider", "action", "excludeFromScan", regex=regex)
+        self._request("ascan", "action", "excludeFromScan", regex=regex)
+
+    def pause_spider(self, spider_scan_id: str) -> None:
+        self._request("spider", "action", "pause", scanId=spider_scan_id)
+
+    def resume_spider(self, spider_scan_id: str) -> None:
+        self._request("spider", "action", "resume", scanId=spider_scan_id)
+
+    def pause_active_scan(self, active_scan_id: str) -> None:
+        self._request("ascan", "action", "pause", scanId=active_scan_id)
+
+    def resume_active_scan(self, active_scan_id: str) -> None:
+        self._request("ascan", "action", "resume", scanId=active_scan_id)
 
     def get_spider_status(self, spider_scan_id: str) -> dict[str, Any]:
         payload = self._request("spider", "view", "status", scanId=spider_scan_id)

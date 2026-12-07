@@ -12,6 +12,8 @@ from app.models.auth import AuthPolicy, AuthSession, SSOProvider
 from app.models.finding import AuditLog
 from app.models.iam import Group, Policy, Role, SSOConfig
 from app.models.user import User
+from app.services.accounts import prepare_new_user, send_onboarding
+from app.services.login_security import check_password_policy
 from app.services.security import access_code_configured, access_code_required, get_current_user, hash_password, normalize_role
 
 # Mounted with ADMIN_ONLY in main.py: every route here requires an administrator.
@@ -66,9 +68,8 @@ def _revoke_sessions(db: Session, user: User) -> int:
     return len(sessions)
 
 
-def _check_password(password: str) -> None:
-    if len(password) < MIN_PASSWORD_LENGTH:
-        raise HTTPException(status_code=400, detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters.")
+def _check_password(password: str, user: User | None = None, email: str | None = None) -> None:
+    check_password_policy(password, username=user.username if user else None, email=email or (user.email if user else None))
 
 
 def _role_for(db: Session, role_id: int | None) -> tuple[int | None, str]:
@@ -86,6 +87,7 @@ class UserCreateSchema(BaseModel):
     role_id: int | None = None
     group_ids: list[int] | None = []
     mfa_enabled: bool = False  # ignored: users enrol MFA themselves
+    tenant_id: str | None = None  # platform operator only; default: the caller's (or X-Tenant-ID) tenant
 
 
 class UserUpdateSchema(BaseModel):
@@ -127,6 +129,8 @@ class SSOConfigSchema(BaseModel):
 class SignInPolicyUpdate(BaseModel):
     allow_local_login: bool | None = None
     captcha_enabled: bool | None = None
+    mfa_required: bool | None = None
+    sso_required: bool | None = None
 
 
 # ================= USER MANAGEMENT =================
@@ -161,6 +165,7 @@ def list_users(db: Session = Depends(get_db)):
             "last_login_ip": u.last_login_ip,
             "active_sessions": active_sessions.get(u.id, 0),
             "created_at": u.created_at.isoformat() if u.created_at else None,
+            "tenant_id": u.tenant_id,
             "groups": [g.name for g in u.groups_rel] if hasattr(u, "groups_rel") else [],
             "group_ids": [g.id for g in u.groups_rel] if hasattr(u, "groups_rel") else [],
         })
@@ -174,32 +179,42 @@ def create_user(payload: UserCreateSchema, db: Session = Depends(get_db), actor:
     email = payload.email.strip().lower()
     if not _EMAIL_RE.match(email):
         raise HTTPException(status_code=400, detail="Enter a valid email address.")
-    if db.query(User).filter(User.email == email).first():
+    # Sign-in names are unique across all tenants.
+    if db.query(User).filter(User.email == email).execution_options(all_tenants=True).first():
         raise HTTPException(status_code=400, detail="A user with this email already exists.")
     uname = (payload.username or email.split("@")[0]).strip()
-    if db.query(User).filter(User.username == uname).first():
+    if db.query(User).filter(User.username == uname).execution_options(all_tenants=True).first():
         raise HTTPException(status_code=400, detail="That username is taken.")
+    tenant_id = None
+    if payload.tenant_id:
+        from app.models.tenant import Tenant
+        from app.services.tenancy import is_platform_user
 
-    temporary_password = None
+        if not is_platform_user(actor):
+            raise HTTPException(status_code=403, detail="Only the platform operator assigns users to organisations.")
+        if db.get(Tenant, payload.tenant_id) is None:
+            raise HTTPException(status_code=400, detail="Unknown organisation.")
+        tenant_id = payload.tenant_id
+
     if payload.password:
-        _check_password(payload.password)
-        pwd_hash = hash_password(payload.password)
-    else:
-        temporary_password = secrets.token_urlsafe(14)
-        pwd_hash = hash_password(temporary_password)
+        _check_password(payload.password, email=email)
     role_id, role = _role_for(db, payload.role_id)
 
-    user = User(email=email, full_name=payload.full_name.strip(), username=uname, password_hash=pwd_hash,
-                role_id=role_id, role=role, mfa_enabled=False, mfa_secret=None, is_active=True)
+    user = User(email=email, full_name=payload.full_name.strip(), username=uname, password_hash="",
+                role_id=role_id, role=role, mfa_enabled=False, mfa_secret=None, is_active=True, auth_source="local",
+                tenant_id=tenant_id)
+    # With a password from the admin the user must change it at first sign-in; without one they
+    # get a one-time link to choose their own. No password is ever e-mailed.
+    prepare_new_user(user, payload.password)
     if payload.group_ids:
         user.groups_rel = db.query(Group).filter(Group.id.in_(payload.group_ids)).all()
     db.add(user)
     db.flush()
-    _audit(db, actor, "user.create", user, {"role": role})
+    _audit(db, actor, "user.create", user, {"role": role, "password_set_by_admin": bool(payload.password)})
     db.commit()
-    response = {"message": "User created.", "user_id": user.id}
-    if temporary_password:
-        response["temporary_password"] = temporary_password
+    db.refresh(user)
+    onboarding = send_onboarding(user, password_was_set=bool(payload.password))
+    response = {"message": "User created.", "user_id": user.id, **onboarding}
     return response
 
 
@@ -226,13 +241,14 @@ def update_user(user_id: str, payload: UserUpdateSchema, db: Session = Depends(g
         email = payload.email.strip().lower()
         if not _EMAIL_RE.match(email):
             raise HTTPException(status_code=400, detail="Enter a valid email address.")
-        if db.query(User).filter(User.email == email, User.id != user.id).first():
+        if db.query(User).filter(User.email == email, User.id != user.id).execution_options(all_tenants=True).first():
             raise HTTPException(status_code=400, detail="Another user already has that email.")
         changes["email"] = [user.email, email]
         user.email = email
     if payload.password and payload.password.strip():
-        _check_password(payload.password.strip())
+        _check_password(payload.password.strip(), user)
         user.password_hash = hash_password(payload.password.strip())
+        user.must_change_password = True
         changes["password"] = "reset"
         changes["sessions_revoked"] = _revoke_sessions(db, user)
     if payload.group_ids is not None:
@@ -246,7 +262,7 @@ def update_user(user_id: str, payload: UserUpdateSchema, db: Session = Depends(g
     if payload.mfa_enabled is True and not user.mfa_enabled:
         raise HTTPException(status_code=400, detail="Users turn MFA on themselves from their profile, so they receive the secret. You can only reset it here.")
     if payload.mfa_enabled is False and user.mfa_enabled:
-        user.mfa_enabled, user.mfa_secret = False, None
+        user.mfa_enabled, user.mfa_secret, user.mfa_pending_secret = False, None, None
         changes["mfa"] = "reset"
     _audit(db, actor, "user.update", user, changes)
     db.commit()
@@ -297,6 +313,28 @@ def reset_user_mfa(user_id: str, db: Session = Depends(get_db), actor: User = De
     _audit(db, actor, "user.mfa_reset", user, {})
     db.commit()
     return {"message": "MFA reset. The user will be asked to set it up again.", "mfa_enabled": False}
+
+
+@router.post("/users/{user_id}/send-setup-link")
+@router.post("/v1/users/{user_id}/send-setup-link")
+def send_password_setup_link(user_id: str, db: Session = Depends(get_db), actor: User = Depends(get_current_user)):
+    """Reset a local user's password by sending them a one-time link (nobody sees the new password)."""
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if (user.auth_source or "local") != "local":
+        raise HTTPException(status_code=400, detail="This user signs in through the directory or SSO; reset the password there.")
+    from app.services.accounts import unusable_password_hash
+
+    user.password_hash = unusable_password_hash()
+    user.must_change_password = False
+    revoked = _revoke_sessions(db, user)
+    db.flush()
+    result = send_onboarding(user, password_was_set=False, reset=True)
+    _audit(db, actor, "user.password_reset_link", user, {"sessions_revoked": revoked, "email_sent": result.get("email_sent")})
+    db.commit()
+    message = "Set-up link e-mailed." if result.get("email_sent") else "E-mail isn't configured: give the user this link."
+    return {"message": message, **result}
 
 
 @router.post("/users/{user_id}/unlock")
@@ -360,6 +398,8 @@ def sign_in_settings(db: Session = Depends(get_db)):
     return {
         "allow_local_login": policy.allow_local_login if policy else True,
         "captcha_enabled": policy.captcha_enabled if policy else False,
+        "mfa_required": policy.mfa_required if policy else False,
+        "sso_required": policy.sso_required if policy else False,
         "access_code_configured": access_code_configured(),
         "access_code_enforced": access_code_required(policy),
         "providers": [{"id": str(p.id), "name": p.name, "type": p.provider_type, "login_url": p.login_url,
@@ -376,21 +416,22 @@ def update_sign_in_settings(payload: SignInPolicyUpdate, db: Session = Depends(g
     if not policy:
         policy = AuthPolicy(policy_name="default")
         db.add(policy)
-    if payload.allow_local_login is False:
+    if payload.allow_local_login is False or payload.sso_required:
         if not db.query(SSOProvider).filter(SSOProvider.enabled.is_(True)).count():
             raise HTTPException(status_code=400, detail="Enable a working SSO provider before turning off password sign-in, or nobody can sign in.")
     if payload.captcha_enabled and not access_code_configured():
         raise HTTPException(status_code=400, detail="Set CAPTCHA_BYPASS_TOKEN to a private code in the API's environment first. Until then there is no code to ask for.")
-    before = {"allow_local_login": policy.allow_local_login, "captcha_enabled": policy.captcha_enabled}
-    if payload.allow_local_login is not None:
-        policy.allow_local_login = payload.allow_local_login
-    if payload.captcha_enabled is not None:
-        policy.captcha_enabled = payload.captcha_enabled
+    fields = ("allow_local_login", "captcha_enabled", "mfa_required", "sso_required")
+    before = {f: getattr(policy, f) for f in fields}
+    for f in fields:
+        value = getattr(payload, f)
+        if value is not None:
+            setattr(policy, f, value)
+    after = {f: getattr(policy, f) for f in fields}
     db.add(AuditLog(actor=actor.username, action="auth.policy_update", resource_type="auth", resource_id="default",
-                    details={"before": before, "after": {"allow_local_login": policy.allow_local_login, "captcha_enabled": policy.captcha_enabled}}))
+                    details={"before": before, "after": after}))
     db.commit()
-    return {"allow_local_login": policy.allow_local_login, "captcha_enabled": policy.captcha_enabled,
-            "access_code_enforced": access_code_required(policy)}
+    return {**after, "access_code_enforced": access_code_required(policy)}
 
 
 @router.post("/sso-providers/{provider_id}/toggle")

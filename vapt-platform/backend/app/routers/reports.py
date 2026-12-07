@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
@@ -10,7 +10,6 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.finding import Finding
 from app.models.scan import Scan
-from app.services.security import decode_token, jwt, SECRET_KEY, ALGORITHM
 from app.services.reporting import (
     REPORT_UPLOADS_DIR,
     build_report_preview,
@@ -27,6 +26,7 @@ from app.services.reporting import (
 
 from app.services.security import require_analyst
 from app.services import report_studio
+from app.services.delta import DeltaError, compare_scans, delta_csv, delta_pdf, normalize_target, previous_scan
 
 router = APIRouter(prefix="/reports", tags=["Reports"])
 
@@ -46,33 +46,11 @@ class ReportRequest(BaseModel):
     include_compliance_map: bool = True
 
 
-class ReportDownloadLinkResponse(BaseModel):
-    download_url: str
-    expires_in: int = 300
-
-
 def _normalize_mode(mode: str | None) -> str:
     normalized_mode = (mode or "executive").strip().lower()
     if normalized_mode not in {"executive", "technical", "compliance"}:
         normalized_mode = "executive"
     return normalized_mode
-
-
-def _issue_download_token(payload: ReportRequest) -> tuple[str, int]:
-    expires_in = 300
-    expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
-    token = jwt.encode(
-        {
-            "type": "report_download",
-            "mode": _normalize_mode(payload.mode),
-            "selected_targets": payload.selected_targets,
-            "report_title": payload.report_title,
-            "exp": expires_at,
-        },
-        SECRET_KEY,
-        algorithm=ALGORITHM,
-    )
-    return token, expires_in
 
 
 @router.get("/findings.json", response_class=PlainTextResponse)
@@ -83,6 +61,63 @@ def export_json(db: Session = Depends(get_db)):
 @router.get("/findings.csv", response_class=PlainTextResponse)
 def export_csv(db: Session = Depends(get_db)):
     return export_findings_csv(db.query(Finding).all())
+
+
+def _scan_or_404(db: Session, scan_id: str) -> Scan:
+    import uuid as _uuid
+
+    try:
+        scan = db.get(Scan, _uuid.UUID(str(scan_id)))
+    except ValueError:
+        scan = None
+    if scan is None:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    return scan
+
+
+@router.get("/delta/baselines")
+def delta_baselines(current: str = Query(...), db: Session = Depends(get_db)):
+    """Earlier scans of the same target that the current scan can be compared with (newest first)."""
+    scan = _scan_or_404(db, current)
+    target = normalize_target(scan.target)
+    rows = (db.query(Scan).filter(Scan.id != scan.id, Scan.created_at < scan.created_at,
+                                  Scan.status.in_(["completed", "failed", "cancelled"]))
+            .order_by(Scan.created_at.desc()).limit(500).all())
+    return [{"id": str(s.id), "name": s.scan_name, "status": s.status, "tool": s.tool, "scan_type": s.scan_type,
+             "created_at": s.created_at.isoformat() if s.created_at else None,
+             "finished_at": s.finished_at.isoformat() if s.finished_at else None}
+            for s in rows if normalize_target(s.target) == target][:50]
+
+
+@router.get("/delta")
+def delta_report(
+    current: str = Query(..., description="The newer scan"),
+    base: str | None = Query(default=None, description="The baseline scan; defaults to the previous completed scan"),
+    format: str = Query(default="json", pattern="^(json|csv|pdf)$"),
+    db: Session = Depends(get_db),
+):
+    """What changed between two scans of the same target: new, fixed and still-open findings."""
+    current_scan = _scan_or_404(db, current)
+    if base:
+        base_scan = _scan_or_404(db, base)
+    else:
+        base_scan = previous_scan(db, current_scan)
+        if base_scan is None:
+            raise HTTPException(status_code=404, detail="There is no earlier completed scan of this target to "
+                                                        "compare with.")
+    try:
+        delta = compare_scans(db, base_scan, current_scan)
+    except DeltaError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    if format == "csv":
+        return PlainTextResponse(delta_csv(delta), media_type="text/csv", headers={
+            "Content-Disposition": f'attachment; filename="delta-report-{stamp}.csv"'})
+    if format == "pdf":
+        company = (load_report_branding() or {}).get("company_name") or ""
+        return Response(delta_pdf(delta, company_name=company), media_type="application/pdf", headers={
+            "Content-Disposition": f'attachment; filename="delta-report-{stamp}.pdf"'})
+    return delta
 
 
 @router.get("/summary")
@@ -138,12 +173,6 @@ def preview_report(payload: ReportRequest, db: Session = Depends(get_db)):
     )
 
 
-@router.post("/download-link", response_model=ReportDownloadLinkResponse)
-def create_download_link(payload: ReportRequest):
-    token, expires_in = _issue_download_token(payload)
-    return ReportDownloadLinkResponse(download_url=f"/api/reports/findings.pdf/download?token={token}", expires_in=expires_in)
-
-
 @router.post("/findings.pdf")
 def export_pdf_custom(payload: ReportRequest, db: Session = Depends(get_db)):
     normalized_mode = _normalize_mode(payload.mode)
@@ -173,28 +202,6 @@ def export_docx_custom(payload: ReportRequest, db: Session = Depends(get_db)):
         content=docx_payload,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": f"attachment; filename=findings-report-{normalized_mode}.docx"},
-    )
-
-
-@router.get("/findings.pdf/download")
-def export_pdf_from_token(token: str = Query(...), db: Session = Depends(get_db)):
-    try:
-        payload = decode_token(token)
-    except Exception as exc:
-        return Response(content='{"detail":"Invalid or expired report download token."}', media_type="application/json", status_code=400)
-    if payload.get("type") != "report_download":
-        return Response(content='{"detail":"Invalid report download token."}', media_type="application/json", status_code=400)
-    normalized_mode = _normalize_mode(payload.get("mode"))
-    pdf_payload = export_findings_pdf(
-        db.query(Finding).all(),
-        mode=normalized_mode,
-        selected_targets=payload.get("selected_targets") or [],
-        report_title=payload.get("report_title"),
-    )
-    return Response(
-        content=pdf_payload,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=findings-report-{normalized_mode}.pdf"},
     )
 
 

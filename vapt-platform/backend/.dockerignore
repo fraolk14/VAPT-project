@@ -9,3 +9,7 @@ __pycache__/
 .github/
 .vscode/
 tests/
+# Agent configuration from a developer machine (contains an agent key); never ship it.
+bin/config.json
+# Runtime data lives in a volume, not in the image.
+app/data/uploads/
