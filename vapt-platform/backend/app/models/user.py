@@ -32,6 +32,12 @@ class User(Base):
     auth_source = Column(String, default="local", nullable=False)
     mfa_enabled = Column(Boolean, default=False, nullable=False)
     mfa_secret = Column(String, nullable=True)
+    # Secret being enrolled; becomes mfa_secret only after the user proves it with a code.
+    mfa_pending_secret = Column(String, nullable=True)
+    # Last accepted TOTP time step, so a code cannot be replayed within its validity window.
+    mfa_last_totp_step = Column(Integer, default=0, nullable=False)
+    must_change_password = Column(Boolean, default=False, nullable=False)
+    password_changed_at = Column(DateTime(timezone=True), nullable=True)
     mfa_delivery_method = Column(String, default="totp", nullable=False)
     email_mfa_code = Column(String, nullable=True)
     email_mfa_expires_at = Column(DateTime(timezone=True), nullable=True)

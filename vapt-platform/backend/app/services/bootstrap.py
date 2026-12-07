@@ -21,6 +21,12 @@ def ensure_runtime_schema() -> None:
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_delivery_method VARCHAR NOT NULL DEFAULT 'totp'",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_mfa_code VARCHAR",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_mfa_expires_at TIMESTAMPTZ",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_pending_secret VARCHAR",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_last_totp_step INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ",
+        # E-mail MFA codes are now stored hashed; drop any plaintext code left from before.
+        "UPDATE users SET email_mfa_code = NULL WHERE email_mfa_code IS NOT NULL AND length(email_mfa_code) < 64",
         "ALTER TABLE assets ADD COLUMN IF NOT EXISTS hostname VARCHAR",
         "ALTER TABLE assets ADD COLUMN IF NOT EXISTS ip_address VARCHAR",
         "ALTER TABLE assets ADD COLUMN IF NOT EXISTS url VARCHAR",
@@ -405,9 +411,35 @@ def ensure_runtime_schema() -> None:
         WHERE f.scan_id = s.id AND f.asset_id IS NULL
         """,
     ]
-    with engine.begin() as connection:
-        for statement in statements:
-            try:
+    # One transaction per statement: in Postgres a failed statement aborts its whole transaction,
+    # which would silently skip every statement after it.
+    for statement in statements:
+        try:
+            with engine.begin() as connection:
                 connection.execute(text(statement))
-            except Exception as exc:
-                print(f"[Schema Bootstrap Warning] Skipping statement execution: {exc}")
+        except Exception as exc:
+            print(f"[Schema Bootstrap Warning] Skipping statement execution: {exc}")
+    try:
+        run_data_migrations()
+    except Exception as exc:
+        print(f"[Schema Bootstrap Warning] data migrations: {exc}")
+
+
+def run_data_migrations() -> None:
+    """Python-side data migrations. Each step is idempotent."""
+    from app.database import SessionLocal
+    from app.models.auth import SSOProvider
+    from app.services.crypto import encrypt_secret, is_encrypted
+
+    db = SessionLocal()
+    try:
+        changed = 0
+        for provider in db.query(SSOProvider).filter(SSOProvider.client_secret.isnot(None)).all():
+            if provider.client_secret and not is_encrypted(provider.client_secret):
+                provider.client_secret = encrypt_secret(provider.client_secret)
+                changed += 1
+        if changed:
+            db.commit()
+            print(f"[Schema Bootstrap] Encrypted {changed} stored SSO client secret(s).")
+    finally:
+        db.close()

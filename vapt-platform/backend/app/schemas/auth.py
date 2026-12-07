@@ -7,7 +7,8 @@ from pydantic import BaseModel, Field, field_validator
 class UserCreate(BaseModel):
     username: str
     email: str
-    password: str
+    # Empty: the user gets an e-mailed link to choose their own password.
+    password: str | None = None
     role: str = "viewer"
     group_name: str | None = None
     mfa_delivery_method: str = "totp"
@@ -48,8 +49,42 @@ class TokenResponse(BaseModel):
     expires_in: int = 0
     requires_mfa: bool = False
     mfa_ticket: str | None = None
+    # Further sign-in steps. When set, access_token is empty and step_ticket continues the sign-in.
+    requires_password_change: bool = False
+    requires_mfa_enrollment: bool = False
+    step_ticket: str | None = None
     session_id: str | None = None
     device_name: str | None = None
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class StepPasswordRequest(BaseModel):
+    ticket: str
+    new_password: str
+    device_name: str | None = None
+
+
+class PasswordForgotRequest(BaseModel):
+    email: str
+
+
+class StepTicketRequest(BaseModel):
+    ticket: str
+
+
+class StepMFAEnrollFinish(BaseModel):
+    ticket: str
+    code: str = Field(min_length=6, max_length=8)
+    device_name: str | None = None
+
+
+class MFADisableRequest(BaseModel):
+    password: str | None = None
+    code: str | None = None
 
 
 class UserResponse(BaseModel):
@@ -63,6 +98,7 @@ class UserResponse(BaseModel):
     mfa_enabled: bool
     mfa_delivery_method: str = "totp"
     is_active: bool
+    must_change_password: bool = False
     last_login_at: datetime | None = None
 
     class Config:
@@ -73,10 +109,18 @@ class MFATotpSetupResponse(BaseModel):
     secret: str
     otpauth_url: str
     manual_entry_key: str
+    qr_svg: str | None = None  # data: URI of the QR code, when the QR library is installed
+
+
+class MFASetupRequest(BaseModel):
+    # Needed to replace or change an existing MFA method.
+    password: str | None = None
+    code: str | None = None
 
 
 class MFAVerifyRequest(BaseModel):
     code: str = Field(min_length=6, max_length=8)
+    method: str = "totp"  # "totp" or "email"
 
 
 class MFAEmailSetupResponse(BaseModel):

@@ -131,6 +131,8 @@ def get_auth_policy(db: Session) -> AuthPolicy | None:
 
 def ensure_account_not_locked(user: User) -> None:
     locked_until = user.locked_until
+    if locked_until is not None and locked_until.tzinfo is None:
+        locked_until = locked_until.replace(tzinfo=timezone.utc)
     if locked_until and locked_until > datetime.now(timezone.utc):
         raise HTTPException(status_code=423, detail="Account temporarily locked due to repeated failed sign-in attempts")
 
