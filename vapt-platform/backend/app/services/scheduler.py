@@ -8,6 +8,7 @@ so several API processes never launch the same run twice.
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -171,13 +172,26 @@ def run_due_schedules() -> int:
     return attempted
 
 
+TICKET_SYNC_SECONDS = int(os.getenv("TICKET_SYNC_SECONDS", "900"))
+_last_ticket_sync = 0.0
+
+
 def run_housekeeping() -> None:
-    """Time-based workflow rules: reopen findings whose risk acceptance expired."""
+    """Time-based workflow rules: reopen findings whose risk acceptance expired; follow ticket status."""
+    global _last_ticket_sync
+    from app.services.connectors import sync_open_tickets
     from app.services.finding_workflow import reopen_expired_risk_acceptances
 
     db = SessionLocal()
     try:
         reopen_expired_risk_acceptances(db)
+        if TICKET_SYNC_SECONDS > 0 and time.monotonic() - _last_ticket_sync > TICKET_SYNC_SECONDS:
+            _last_ticket_sync = time.monotonic()
+            try:
+                sync_open_tickets(db)
+            except Exception as exc:
+                db.rollback()
+                print(f"[scheduler] ticket sync failed: {exc}")
     finally:
         db.close()
 

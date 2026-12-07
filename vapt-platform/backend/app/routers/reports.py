@@ -27,6 +27,7 @@ from app.services.reporting import (
 
 from app.services.security import require_analyst
 from app.services import report_studio
+from app.services.delta import DeltaError, compare_scans, delta_csv, delta_pdf, normalize_target, previous_scan
 
 router = APIRouter(prefix="/reports", tags=["Reports"])
 
@@ -83,6 +84,63 @@ def export_json(db: Session = Depends(get_db)):
 @router.get("/findings.csv", response_class=PlainTextResponse)
 def export_csv(db: Session = Depends(get_db)):
     return export_findings_csv(db.query(Finding).all())
+
+
+def _scan_or_404(db: Session, scan_id: str) -> Scan:
+    import uuid as _uuid
+
+    try:
+        scan = db.get(Scan, _uuid.UUID(str(scan_id)))
+    except ValueError:
+        scan = None
+    if scan is None:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    return scan
+
+
+@router.get("/delta/baselines")
+def delta_baselines(current: str = Query(...), db: Session = Depends(get_db)):
+    """Earlier scans of the same target that the current scan can be compared with (newest first)."""
+    scan = _scan_or_404(db, current)
+    target = normalize_target(scan.target)
+    rows = (db.query(Scan).filter(Scan.id != scan.id, Scan.created_at < scan.created_at,
+                                  Scan.status.in_(["completed", "failed", "cancelled"]))
+            .order_by(Scan.created_at.desc()).limit(500).all())
+    return [{"id": str(s.id), "name": s.scan_name, "status": s.status, "tool": s.tool, "scan_type": s.scan_type,
+             "created_at": s.created_at.isoformat() if s.created_at else None,
+             "finished_at": s.finished_at.isoformat() if s.finished_at else None}
+            for s in rows if normalize_target(s.target) == target][:50]
+
+
+@router.get("/delta")
+def delta_report(
+    current: str = Query(..., description="The newer scan"),
+    base: str | None = Query(default=None, description="The baseline scan; defaults to the previous completed scan"),
+    format: str = Query(default="json", pattern="^(json|csv|pdf)$"),
+    db: Session = Depends(get_db),
+):
+    """What changed between two scans of the same target: new, fixed and still-open findings."""
+    current_scan = _scan_or_404(db, current)
+    if base:
+        base_scan = _scan_or_404(db, base)
+    else:
+        base_scan = previous_scan(db, current_scan)
+        if base_scan is None:
+            raise HTTPException(status_code=404, detail="There is no earlier completed scan of this target to "
+                                                        "compare with.")
+    try:
+        delta = compare_scans(db, base_scan, current_scan)
+    except DeltaError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    if format == "csv":
+        return PlainTextResponse(delta_csv(delta), media_type="text/csv", headers={
+            "Content-Disposition": f'attachment; filename="delta-report-{stamp}.csv"'})
+    if format == "pdf":
+        company = (load_report_branding() or {}).get("company_name") or ""
+        return Response(delta_pdf(delta, company_name=company), media_type="application/pdf", headers={
+            "Content-Disposition": f'attachment; filename="delta-report-{stamp}.pdf"'})
+    return delta
 
 
 @router.get("/summary")

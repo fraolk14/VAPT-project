@@ -65,6 +65,34 @@ Copy the dumps off the server, together with `.env`. Stored secrets (SSO client 
 credentials, connector tokens) are encrypted with `DATA_ENCRYPTION_KEY` (or with a key derived
 from `JWT_SECRET`), so the dumps cannot be used without it.
 
+## Connectors (tickets and SIEM)
+
+Administrators add connectors under Connectors. Tokens and passwords are encrypted with
+`DATA_ENCRYPTION_KEY` and never shown again.
+
+- **Jira**: the site address, the project key and the issue type. For Jira Cloud, enter the
+  account e-mail and an API token. For Jira Server or Data Center, leave the e-mail empty and
+  enter a personal access token.
+- **ServiceNow**: the instance address, the table (`incident` by default), the user and the
+  password. The account needs create and read rights on the table.
+- **Splunk HEC**: the collector address (for example `https://splunk:8088`) and the HEC token.
+  The index and sourcetype are optional.
+- **Syslog**: host, port and protocol (UDP, TCP or TLS). The payload is CEF or JSON, in RFC 5424
+  framing. For TLS with a private CA, paste the CA certificate.
+
+Analysts open tickets from a finding, one at a time or in bulk. The platform checks ticket
+status every 15 minutes (`TICKET_SYNC_SECONDS`). If "closing the ticket resolves the finding"
+is on, a done ticket marks the finding resolved, and the next scan verifies the fix.
+
+The SIEM connectors receive four kinds of events: new findings, status changes, finished scans
+and audit-log entries. Each connector can filter by event kind and by minimum severity. If the
+SIEM is down, events wait and are retried. Each connector keeps up to 5,000 waiting events.
+After a longer outage, use **Backfill** to re-send findings from a past date (at most 90 days).
+
+Delta reports compare two scans of the same target: Reports, then Delta. The baseline is the
+previous completed scan, or one you pick. The report lists new findings, fixed findings, findings
+still open and severity changes, as JSON, CSV or PDF.
+
 ## Persistent data
 
 Report branding and uploads live in the `vap_data` volume (`/app/app/data`). They are no longer
