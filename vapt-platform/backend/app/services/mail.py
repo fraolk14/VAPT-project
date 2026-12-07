@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import smtplib
+import ssl
 from email.message import EmailMessage
 
 
@@ -33,9 +34,16 @@ def send_email(*, to_address: str, subject: str, body: str) -> None:
     message["Subject"] = subject
     message.set_content(body)
 
-    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as server:
-        if SMTP_USE_TLS:
-            server.starttls()
+    # Verify the server certificate and hostname; smtplib's starttls() does not by default.
+    tls_context = ssl.create_default_context()
+    if SMTP_PORT == 465:
+        # Implicit TLS (SMTPS).
+        smtp = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20, context=tls_context)
+    else:
+        smtp = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20)
+    with smtp as server:
+        if SMTP_USE_TLS and SMTP_PORT != 465:
+            server.starttls(context=tls_context)
         if SMTP_USERNAME:
             server.login(SMTP_USERNAME, SMTP_PASSWORD)
         server.send_message(message)
