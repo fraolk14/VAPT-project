@@ -85,6 +85,7 @@ class DevSecOpsEventResponse(BaseModel):
     status: str
     summary: str | None = None
     payload: dict = Field(default_factory=dict)
+    gate: dict | None = None
     created_at: datetime
 
     class Config:

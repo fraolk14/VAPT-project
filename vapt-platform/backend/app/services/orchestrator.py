@@ -474,29 +474,6 @@ def run_mock_scan(db: Session, scan: Scan) -> Scan:
     return scan
 
 
-def launch_openvas_scan(db: Session, scan: Scan) -> Scan:
-    client = OpenVASClient()
-    metadata = client.launch_scan(scan.target, scan.profile)
-
-    scan.status = "queued"
-    scan.started_at = datetime.now(timezone.utc)
-    scan.progress = "0"
-    scan.error_message = None
-    scan.engine_metadata = {**scan.engine_metadata, **metadata}
-    db.add(
-        AuditLog(
-            actor=scan.triggered_by or "system",
-            action="scan.launch",
-            resource_type="scan",
-            resource_id=str(scan.id),
-            details={"tool": scan.tool, "target": scan.target, "remote_task_id": metadata["remote_task_id"]},
-        )
-    )
-    db.commit()
-    db.refresh(scan)
-    return refresh_openvas_scan(db, scan)
-
-
 def run_direct_network_scan(db: Session, scan: Scan) -> Scan:
     """
     Dual-engine network scan:

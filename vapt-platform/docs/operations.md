@@ -172,6 +172,56 @@ Python plugin is registered disabled; enabling it approves that exact file (SHA-
 scanner nodes only run approved code. Every hook has a time limit (`PLUGIN_TIMEOUT_SECONDS`, 60) and
 a failing plugin never stops a scan.
 
+## DevSecOps pipeline gate
+
+Create a hook under Integrations → DevSecOps (it shows the hook ID and secret once). A CI job posts
+its results to `POST /api/platform/devsecops/ingest/<hook-id>` with the header `X-Hook-Token:
+<secret>`, either as SARIF 2.1.0 (Semgrep, CodeQL, Trivy, Checkov, Gitleaks and most other scanners
+can write it) or as `{"tool": "...", "findings": [{"title", "severity", "location", "cve_id", ...}]}`.
+
+- Severities are normalised (SARIF levels, `security-severity` scores, CVSS numbers and common
+  words such as "moderate"); unknown values count as medium and are listed in `gate.warnings`.
+- Repeat runs update the same findings: one still reported keeps its record (assignment, comments,
+  tickets, accepted risk); one the same tool no longer reports is resolved; one that returns is
+  reopened. Different tools on one hook never resolve each other's findings.
+- The answer's `gate` says whether the run passed. By default it fails on any open finding of
+  severity high or above; send `"gate": {"fail_on": "critical", "new_only": true}` (or set
+  `fail_on` / `gate_new_only` in the hook's metadata) to change that. Accepted risks and false
+  positives never fail the gate. Reports are limited to `DEVSECOPS_MAX_REPORT_MB` (25 MB).
+
+GitHub Actions example (secrets `VAP_URL`, `VAP_HOOK_ID`, `VAP_HOOK_TOKEN`):
+
+```yaml
+- name: Send SARIF to VAP and apply the gate
+  run: |
+    jq -n --slurpfile s results.sarif '{sarif: $s[0], pipeline: {repo: env.GITHUB_REPOSITORY, sha: env.GITHUB_SHA}}' > vap.json
+    curl -fsS -X POST "$VAP_URL/api/platform/devsecops/ingest/$VAP_HOOK_ID"       -H "X-Hook-Token: $VAP_HOOK_TOKEN" -H "Content-Type: application/json" --data @vap.json > gate.json
+    jq '.summary' gate.json
+    jq -e '.gate.passed' gate.json > /dev/null
+  env:
+    VAP_URL: ${{ secrets.VAP_URL }}
+    VAP_HOOK_ID: ${{ secrets.VAP_HOOK_ID }}
+    VAP_HOOK_TOKEN: ${{ secrets.VAP_HOOK_TOKEN }}
+```
+
+## Findings API paging
+
+`GET /api/findings/` still returns every finding (grouped) by default. API clients can filter in
+the database with `status`, `severity` (both repeatable) and `scan_id`, and page with `limit`
+(1–5000) and `offset`; the `X-Total-Count` header carries the total.
+
+## Public IP lookup
+
+The scanner's public IP appears in "allow-list this address" advice and on the threat map. Set
+`PUBLIC_IP` to state it, or `PUBLIC_IP_LOOKUP=off` to never ask api.ipify.org (air-gapped or
+privacy-sensitive installations).
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and push to main: the backend unit tests
+(`python -m unittest discover -s tests -t .` with `ENV=development`), the frontend lint and build,
+and a build of both images (not pushed). Actions are pinned to commit SHAs; update them deliberately.
+
 ## Persistent data
 
 Report branding and uploads live in the `vap_data` volume (`/app/app/data`). They are no longer

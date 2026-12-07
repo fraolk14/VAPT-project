@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from app.services.cve_lookup import lookup_cve_for_service
-from app.services.threat_intelligence import _infer_company_name, fetch_abusech_events
+from app.services.threat_intelligence import _infer_company_name, _lookup_company_from_rdap, fetch_abusech_events
 
 
 class ThreatIntelligenceTests(unittest.TestCase):
@@ -31,18 +31,25 @@ class ThreatIntelligenceTests(unittest.TestCase):
         self.assertIsNone(result["severity"])
         mock_get.assert_not_called()
 
-    def test_infer_company_name_prefers_live_company_lookup(self):
+    def test_infer_company_name_prefers_rdap_registrant(self):
+        _lookup_company_from_rdap.cache_clear()
         with patch("app.services.threat_intelligence.requests.get") as mock_get:
             mock_get.return_value.raise_for_status.return_value = None
             mock_get.return_value.json.return_value = {
-                "results": {
-                    "companies": [{"company": {"name": "Example Corp"}}]
-                }
+                "entities": [{"vcardArray": ["vcard", [["version", {}, "text", "4.0"], ["org", {}, "text", "Example Corp"]]]}]
             }
 
             company_name = _infer_company_name("api.example.com", "United States")
 
         self.assertEqual(company_name, "Example Corp")
+        self.assertTrue(mock_get.call_args.args[0].startswith("https://rdap.org/domain/"))
+        _lookup_company_from_rdap.cache_clear()
+
+    def test_infer_company_name_falls_back_to_the_domain(self):
+        _lookup_company_from_rdap.cache_clear()
+        with patch("app.services.threat_intelligence.requests.get", side_effect=OSError("offline")):
+            self.assertEqual(_infer_company_name("api.example.com", "United States"), "Example")
+        _lookup_company_from_rdap.cache_clear()
 
     def test_fetch_abusech_events_uses_configured_key_and_endpoint(self):
         os.environ["ABUSECH_API_KEY"] = "test-key"

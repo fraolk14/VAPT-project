@@ -108,22 +108,12 @@ def pace(name: str | None = None) -> dict[str, Any]:
     return {"name": name if name in PACES else "polite", **PACES.get(name, PACES["polite"])}
 
 
-_public_ip: dict[str, Any] = {"at": 0.0, "ip": ""}
-
-
 def scanner_public_ip() -> str:
-    """The IP the target sees, for 'allow-list this address' advice. Cached; empty if unknown."""
-    import time
+    """The IP the target sees, for 'allow-list this address' advice. Cached; empty if unknown
+    (or if PUBLIC_IP_LOOKUP=off and PUBLIC_IP is not set)."""
+    from app.services.public_ip import public_ip
 
-    import requests
-
-    if time.time() - _public_ip["at"] > 3600:
-        try:
-            _public_ip["ip"] = requests.get("https://api.ipify.org", timeout=5).text.strip()[:45]
-        except Exception:
-            _public_ip["ip"] = ""
-        _public_ip["at"] = time.time()
-    return _public_ip["ip"]
+    return public_ip()
 
 
 def blocked_advice(host: str) -> str:

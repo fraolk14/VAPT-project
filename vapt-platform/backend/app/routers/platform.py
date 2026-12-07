@@ -1,4 +1,7 @@
+import json
+import os
 import uuid
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from sqlalchemy.orm import Session
 
@@ -29,6 +32,7 @@ from app.services.platform import (
 from app.services.security import enforce_roles, get_current_user, normalize_role
 
 router = APIRouter(prefix="/platform", tags=["Platform"])
+MAX_INGEST_BYTES = int(os.getenv("DEVSECOPS_MAX_REPORT_MB", "25")) * 1024 * 1024
 
 
 @router.get("/plugins", response_model=list[PluginResponse])
@@ -257,13 +261,33 @@ async def ingest_devsecops_event(
     x_hook_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
-    hook = db.get(DevSecOpsHook, hook_id)
+    try:
+        hook = db.get(DevSecOpsHook, uuid.UUID(hook_id))
+    except ValueError:
+        hook = None
     if not hook:
         raise HTTPException(status_code=404, detail="Hook not found")
     if not verify_hook_secret(hook, x_hook_token):
         raise HTTPException(status_code=401, detail="Invalid hook token")
-    payload = await request.json()
-    return record_devsecops_event(db, hook, payload)
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_INGEST_BYTES:
+        raise HTTPException(status_code=413, detail="The pipeline report is too large.")
+    body = await request.body()
+    if len(body) > MAX_INGEST_BYTES:
+        raise HTTPException(status_code=413, detail="The pipeline report is too large.")
+    try:
+        payload = json.loads(body or b"{}")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="The body must be JSON (VAP findings or a SARIF log).")
+    from app.services.pipeline_gate import IngestError
+    from app.services.tenancy import DEFAULT_TENANT, scoped_to
+
+    try:
+        with scoped_to(db, DEFAULT_TENANT):
+            return record_devsecops_event(db, hook, payload)
+    except IngestError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.get("/attack-surface/summary", response_model=AttackSurfaceSummary)

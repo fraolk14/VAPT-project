@@ -8,6 +8,59 @@ Severity scale: **Critical** = exploitable account or system compromise. **High*
 
 ---
 
+## 0. Status after the fix branch (2026-12-07, not deployed)
+
+All review items and the "next" and "later" features below are implemented on branch
+`claude/festive-morse-939b2b` with unit tests (backend suite: 231 tests, all passing in a clean
+Python 3.11 container). Nothing has been deployed. Sections 1–7 are the original review, kept for
+reference.
+
+| Item | Status | Where |
+|---|---|---|
+| C1 LDAP any password | Fixed: re-bind on every sign-in, escaped filter, settings from env | `24248c4` |
+| H1 SSO takeover | Fixed: identities by (provider, sub), verified e-mail, browser-bound state/nonce/PKCE | `24248c4` |
+| H2 PDF markup | Fixed: scanner text reduced to escaped plain text | `66b0343` |
+| H3 Scope and attribution | Fixed: scope module with deny list and enforcement; every launch attributed and audited | `9f47b07` |
+| H4 Agent install chain | Fixed in code: HTTPS + SHA-256 check, DPAPI key storage. **Rebuild and sign the agent exe** | `e4fbf72` |
+| H5 HTTPS | Fixed: TLS listener, HSTS, API on localhost only | `e4fbf72` |
+| H6 Policies | Fixed: MFA/SSO requirements enforced at sign-in, enrolment screens, re-auth to disable MFA | `24248c4`, `791de79` |
+| M1 Rate limiting | Fixed: per-IP throttling with progressive delay | `24248c4` |
+| M2 Secrets | Fixed: hashed e-mail codes and enrolment tokens, constant-time compares, SSO secret and connector tokens encrypted (`DATA_ENCRYPTION_KEY`) | `24248c4`, `66b0343`, `5f380e4` |
+| M3 Welcome password | Fixed: one-time set-up links, forced change for temporary passwords | `24248c4`, `791de79` |
+| M4 Finding workflow | Fixed: validated states, risk acceptance with approver/expiry, comments | `7febda9`, `791de79` |
+| M5 Pause / concurrency | Fixed: engines paused; per-node concurrency limit with a durable queue | `9f47b07`, `8475e37` |
+| M6 Scope policies / tenancy | Fixed: multi-tenancy enforced in the ORM for every tenant-owned table | `352d11c` |
+| M7 Headers | Fixed: strict CSP, frame, nosniff, referrer and permissions policies; `server_tokens off` | `e4fbf72` |
+| M8 Operations | Fixed: non-root API, `ENV=production`, nightly `pg_dump` with rotation and disk warning | `e4fbf72` |
+| M9 Build hygiene | Fixed: images pinned by digest, `npm ci`, CI workflow, failing test fixed. Alembic still to adopt | `e4fbf72`, this commit |
+| M10 Scale | Partly fixed: durable worker queue, streamed mobile uploads, filtered/paged findings API. The ~30 dashboard summaries still load findings into memory (see below) | `8475e37`, this commit |
+| Low items | Fixed: dead code removed, download-link endpoint removed (it bypassed tenant filtering), access-code default refused, ipify optional (`PUBLIC_IP`, `PUBLIC_IP_LOOKUP=off`), DevSecOps de-duplication/severity validation/SARIF/pass-fail gate, `/scans/jobs` removed, Elasticsearch on localhost. `passlib` remains | `9f47b07`, `e4fbf72`, this commit |
+| Next version | Done: authenticated scanning, scope module, Jira/ServiceNow, risk acceptance and comments, schedules UI, worker queue, delta reports | `543e033`, `9f47b07`, `5f380e4`, `7febda9`, `8475e37`, `791de79` |
+| Later | Done: multi-tenancy, distributed scanner nodes, SIEM (Splunk HEC, syslog/CEF), EASM, compliance packs, plugin SDK | `352d11c`, `8475e37`, `5f380e4`, `791de79` |
+
+**Still open or to know before release**
+
+- Release steps: rotate the agent key in the tracked `backend/bin/config.json`, then rebuild and
+  sign the Windows agent. Follow the upgrade steps in `docs/operations.md`: back up, add the new
+  `.env` settings, full image rebuild, copy the data volume.
+- Scale: the dashboards, posture, threat-intel and report summaries still read every finding into
+  memory. This is fine at today's volume. Move them to SQL aggregation before a tenant reaches
+  ~100k findings.
+- Schema changes still use startup `ALTER TABLE` (`services/bootstrap.py`). Adopt Alembic before
+  the next schema change.
+- Remote scanner nodes connect to the database directly. Run them over a VPN or SSH tunnel, never
+  with Postgres exposed to the internet.
+- Product limits:
+  - Report branding is platform-wide, not per organisation.
+  - Endpoint-agent data and DevSecOps hooks belong to the operator organisation.
+  - Group names are unique across organisations.
+  - Plugin findings are not re-created when a scan's findings are re-ingested.
+  - `passlib` is unmaintained; it works with the pinned `bcrypt`, but plan a move.
+  - DevSecOps findings recorded before this change have no fingerprint. They are not matched by
+    later runs, so resolve them by hand once.
+
+---
+
 ## 1. Summary
 
 The scanning core is strong and above average for a young product. It has a multi-engine pipeline (OpenVAS, ZAP, Nuclei, Katana, Dalfox, sqlmap, testssl, MobSF, Nmap) that confirms findings before reporting them, polite pacing, de-duplication and correlation, KEV/EPSS enrichment, local LLM remediation (data stays on-premises), API keys with role capping, audit logs, account lockout and readable e-mails.

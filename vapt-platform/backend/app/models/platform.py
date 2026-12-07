@@ -73,6 +73,10 @@ class DevSecOpsEvent(Base):
 
     hook = relationship("DevSecOpsHook", back_populates="events")
 
+    @property
+    def gate(self) -> dict | None:
+        return (self.payload or {}).get("gate")
+
 
 class EndpointSoftwareInventory(Base):
     __tablename__ = "endpoint_software_inventory"

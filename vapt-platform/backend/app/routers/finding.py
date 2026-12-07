@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone
 from itertools import chain
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -154,13 +154,29 @@ def _serialize_finding(finding: Finding, scan_finished_at, asset: Asset | None =
 
 
 @router.get("/", response_model=list[FindingOut])
-def list_findings(db: Session = Depends(get_db)):
-    rows = (
+def list_findings(
+    response: Response,
+    db: Session = Depends(get_db),
+    status: list[str] | None = Query(default=None, description="Only these statuses (repeatable)"),
+    severity: list[str] | None = Query(default=None, description="Only these severities (repeatable)"),
+    scan_id: uuid.UUID | None = Query(default=None, description="Only findings of this scan"),
+    limit: int | None = Query(default=None, ge=1, le=5000, description="Page size; omit for every finding"),
+    offset: int = Query(default=0, ge=0),
+):
+    """Findings grouped by target and issue, most severe first. Filters run in the database; with
+    `limit`, the grouped list is paged and the X-Total-Count header carries the total."""
+    query = (
         db.query(Finding, Scan.finished_at, Asset)
         .outerjoin(Scan, Scan.id == Finding.scan_id)
         .outerjoin(Asset, Asset.id == Finding.asset_id)
-        .all()
     )
+    if status:
+        query = query.filter(Finding.status.in_([s.strip().lower() for s in status]))
+    if severity:
+        query = query.filter(func.lower(Finding.severity).in_([s.strip().lower() for s in severity]))
+    if scan_id:
+        query = query.filter(Finding.scan_id == scan_id)
+    rows = query.all()
     grouped_findings: dict[tuple, dict] = {}
     comment_counts = _comment_counts(db)
     for finding, finished_at, asset in rows:
@@ -263,6 +279,9 @@ def list_findings(db: Session = Depends(get_db)):
         ),
         reverse=True,
     )
+    response.headers["X-Total-Count"] = str(len(findings))
+    if limit is not None or offset:
+        findings = findings[offset:offset + limit] if limit is not None else findings[offset:]
     return findings
 
 

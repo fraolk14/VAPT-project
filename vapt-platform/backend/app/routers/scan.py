@@ -8,7 +8,7 @@ from app.models.user import User
 from app.schemas.finding import FindingOut
 from app.schemas.scan import NetworkScanRequest, ScanCreate, ScanDebugResponse, ScanResponse, WebScanRequest
 from app.services.integrations import ZAPClient
-from app.services.mobile_analysis import persist_mobile_upload
+from app.services.mobile_analysis import UploadRejected, save_mobile_upload
 from app.services.orchestrator import (
     cancel_scan,
     create_scan,
@@ -208,15 +208,10 @@ async def create_mobile_scan(
     if not lowered.endswith((".apk", ".ipa", ".aab")):
         raise HTTPException(status_code=400, detail="Mobile scans require an APK, IPA, or AAB file.")
 
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
-    if len(content) > MAX_MOBILE_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail=f"The app package is {len(content) // (1024 * 1024)} MB; the limit is {MAX_MOBILE_UPLOAD_BYTES // (1024 * 1024)} MB.")
-    if not content.startswith(b"PK"):
-        # APK, AAB and IPA files are all ZIP archives.
-        raise HTTPException(status_code=400, detail="That file isn't a valid app package. APK, AAB and IPA files are ZIP archives; check that the upload isn't corrupted or renamed.")
-    upload_metadata = persist_mobile_upload(filename, content)
+    try:
+        upload_metadata = await save_mobile_upload(file, MAX_MOBILE_UPLOAD_BYTES)
+    except UploadRejected as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
     scan = Scan(
         scan_name=label or f"Mobile Assessment {filename}",
         scan_type="mobile",
