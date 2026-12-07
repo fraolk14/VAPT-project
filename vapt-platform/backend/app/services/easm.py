@@ -170,8 +170,7 @@ def discover(domain: str, *, brute_force: bool = True, sources: dict | None = No
         try:
             for name in fn(domain):
                 found.setdefault(name, set()).add(key)
-            if found:
-                break  # one CT source is enough when it answers
+            break  # one CT source is enough when it answers
         except Exception as exc:  # rate limits and outages are common: fall back to the next source
             notes.append(f"{key} unavailable: {exc.__class__.__name__}")
     wildcard_ips: set[str] = set()

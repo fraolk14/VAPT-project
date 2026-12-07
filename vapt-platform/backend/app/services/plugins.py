@@ -44,6 +44,7 @@ MAX_HOSTS = 256
 USER_AGENT = "Mozilla/5.0 (compatible; VAPT-Platform plugin)"
 
 _loaded: dict[str, VaptPlugin] = {}
+_loaded_sha: dict[str, str] = {}
 _lock = threading.Lock()
 
 
@@ -59,6 +60,8 @@ def _now() -> str:
 # Python plugins
 # ---------------------------------------------------------------------------------------------
 def _plugin_file(entry: Path) -> Path | None:
+    if entry.name.startswith(("_", ".")):
+        return None
     if entry.is_dir() and (entry / "plugin.py").is_file():
         return entry / "plugin.py"
     if entry.is_file() and entry.suffix == ".py" and not entry.name.startswith("_"):
@@ -81,10 +84,16 @@ def _load(path: Path, key: str) -> type[VaptPlugin]:
     return classes[0]
 
 
-def discover(db: Session, directory: Path | None = None) -> dict[str, str]:
-    """Load the plugins in the directory and sync their registrations. Returns {name: status}."""
+def discover(db: Session, directory: Path | None = None, register: bool = True) -> dict[str, str]:
+    """Load the plugins in the directory and sync their registrations. Returns {name: status}.
+
+    Scanner nodes load with register=False: they run a plugin only if the code they loaded is the
+    code an administrator approved (approved_sha256), and leave the registrations to the API."""
     directory = directory or PLUGINS_DIR
     result: dict[str, str] = {}
+    with _lock:  # a plugin removed from the directory stops running at the next rescan
+        _loaded.clear()
+        _loaded_sha.clear()
     if not directory.is_dir():
         return result
     for entry in sorted(directory.iterdir()):
@@ -100,12 +109,16 @@ def discover(db: Session, directory: Path | None = None) -> dict[str, str]:
             reg_name = name
             with _lock:
                 _loaded[name] = cls()
+                _loaded_sha[name] = digest
             status = "loaded"
         except Exception as exc:  # a broken plugin must not stop the platform
             name = entry.stem
             status = f"error: {exc.__class__.__name__}: {exc}"[:500]
             logger.warning("Plugin %s failed to load: %s", entry.name, exc)
             cls = None
+        if not register:
+            result[reg_name or name] = status
+            continue
         reg = db.query(PluginRegistration).filter(PluginRegistration.name == (reg_name or name),
                                                   PluginRegistration.plugin_type == "python").first()
         config = {"path": entry.name, "sha256": digest, "load_status": status,
@@ -126,8 +139,31 @@ def discover(db: Session, directory: Path | None = None) -> dict[str, str]:
         if not cls:
             reg.enabled = False
         result[reg.name] = status
-    db.commit()
+    if register:
+        db.commit()
     return result
+
+
+def load_all(register: bool = True) -> dict[str, str]:
+    """Start-up: load the plugins directory. Never raises."""
+    from app.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        found = discover(db, register=register)
+        if found:
+            logger.info("Plugins: %s", found)
+        return found
+    except Exception as exc:
+        logger.warning("Plugin discovery failed: %s", exc)
+        db.rollback()
+        return {}
+    finally:
+        db.close()
+
+
+def _approved(reg: PluginRegistration) -> bool:
+    return reg.name in _loaded and (reg.config or {}).get("approved_sha256") == _loaded_sha.get(reg.name)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -354,6 +390,7 @@ def run_scan_hooks(db: Session, scan, findings: list[dict[str, Any]]) -> list[di
     meta = scan.engine_metadata or {}
     active = scan.status != "completed" and not meta.get("plugin_checks_done")
     is_web = scan.tool == "zap" or (scan.scan_type or "") == "web"
+    is_network = not is_web and (scan.tool == "openvas" or (scan.scan_type or "") == "network")
     auth_headers: list[str] = []
     if is_web:
         from app.services import web_pipeline as wp
@@ -374,12 +411,12 @@ def run_scan_hooks(db: Session, scan, findings: list[dict[str, Any]]) -> list[di
             try:
                 if reg.plugin_type == "http_check" and is_web and http is not None:
                     extra += _valid(_call(run_http_check, reg.config["template"], scan.target, http), reg.name)
-                elif reg.plugin_type == "python" and reg.name in _loaded:
+                elif reg.plugin_type == "python" and _approved(reg):
                     plugin = _loaded[reg.name]
                     hooks = type(plugin).hooks()
                     if is_web and "check_web" in hooks:
                         extra += _valid(_call(plugin.check_web, scan.target, ctx), reg.name)
-                    if not is_web and "check_host" in hooks:
+                    if is_network and "check_host" in hooks:
                         for host, ports in _hosts(findings, scan.target).items():
                             extra += _valid(_call(plugin.check_host, host, ports, ctx), reg.name)
                 else:
@@ -392,7 +429,7 @@ def run_scan_hooks(db: Session, scan, findings: list[dict[str, Any]]) -> list[di
                                 "plugin_findings": len(extra)}
     result = list(findings) + extra
     for reg in regs:
-        if reg.plugin_type != "python" or reg.name not in _loaded:
+        if reg.plugin_type != "python" or not _approved(reg):
             continue
         plugin = _loaded[reg.name]
         if "on_findings" not in type(plugin).hooks():

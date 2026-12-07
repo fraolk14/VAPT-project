@@ -22,6 +22,8 @@ services:
       - vap_data:/app/app/data
       # The console's TLS certificate (read-only), so installers and agents can pin it.
       - vap_tls:/tls:ro
+      # Python plugins (read-only). New or changed plugins stay disabled until an admin enables them.
+      - ./plugins:/app/plugins:ro
     # Only reachable from this host: users and agents go through nginx (HTTPS).
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
@@ -55,6 +57,7 @@ services:
     volumes:
       - greenbone_gvmd_socket:/run/gvmd:ro
       - vap_data:/app/app/data
+      - ./plugins:/app/plugins:ro
     stop_grace_period: 30s
     depends_on:
       - db

@@ -44,6 +44,9 @@ def main() -> int:
     from app.services.scan_queue import start_node
 
     start_forwarder()  # findings created here reach the SIEM connectors too
+    from app.services.plugins import load_all
+
+    load_all(register=False)  # runs only plugins whose code an administrator approved
     node = start_node("dedicated")
 
     def _stop(signum, _frame):

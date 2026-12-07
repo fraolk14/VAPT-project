@@ -219,6 +219,16 @@ def _scan_kinds(scan: Scan) -> set[str]:
     return kinds
 
 
+def _target_key(value: str) -> str:
+    """A URL filter matches by host, so https://shop.example.com also covers findings on shop.example.com."""
+    v = value.strip().lower().rstrip("/")
+    if "://" in v:
+        from urllib.parse import urlparse
+
+        v = urlparse(v).hostname or v
+    return v
+
+
 def _target_ok(value: str | None, targets: set[str]) -> bool:
     if not targets:
         return True
@@ -233,7 +243,7 @@ def evaluate(db: Session, pack_id: str, *, days: int = 90, targets: Iterable[str
         raise KeyError(pack_id)
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
-    wanted = {t.strip().lower().rstrip("/") for t in (targets or []) if t and t.strip()}
+    wanted = {_target_key(t) for t in (targets or []) if t and t.strip()}
     scans = [s for s in db.query(Scan).filter(Scan.status == "completed").all()
              if _aware(s.finished_at or s.created_at) and _aware(s.finished_at or s.created_at) >= since
              and _target_ok(s.target, wanted)]

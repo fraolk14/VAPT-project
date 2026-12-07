@@ -289,6 +289,14 @@ def _store_findings(db: Session, scan: Scan, normalized_findings: list[dict[str,
     from app.services.tenancy import scoped_to
 
     with scoped_to(db, scan.tenant_id):
+        try:
+            from app.services.plugins import run_scan_hooks
+
+            normalized_findings = run_scan_hooks(db, scan, list(normalized_findings or []))
+        except Exception as exc:  # plugins must never cost the scan its results
+            import logging
+
+            logging.getLogger(__name__).warning("Plugins skipped for scan %s: %s", scan.id, exc)
         _store_findings_scoped(db, scan, normalized_findings)
 
 

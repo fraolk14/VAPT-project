@@ -122,6 +122,56 @@ Delta reports compare two scans of the same target: Reports, then Delta. The bas
 previous completed scan, or one you pick. The report lists new findings, fixed findings, findings
 still open and severity changes, as JSON, CSV or PDF.
 
+## Organisations (multi-tenancy)
+
+The installation's own organisation (`default`) is the platform operator. Its users see every
+organisation's data; to work on behalf of one customer, pick it in the organisation switcher (the
+API takes an `X-Tenant-ID: <slug>` header). Operator administrators add organisations under
+Operations > Organisations and create each one's first administrator from Users (choose the
+organisation). From then on that administrator manages the organisation's own users.
+
+- Every scan, finding, asset, schedule, scope entry, credential, connector, ticket, EASM domain,
+  group and audit entry belongs to one organisation. Users of a customer organisation only ever see
+  and change their own; asking for another organisation's record answers "not found".
+- Each organisation has its own scope (authorized targets). An operator scanning on a customer's
+  behalf is held to that customer's scope.
+- Platform-wide features stay with the operator: organisations, scope enforcement mode, sign-in
+  policy, scanner nodes, plugins, DevSecOps hooks and endpoint agents.
+- Suspending an organisation signs its users out at their next request. The operator organisation
+  cannot be suspended.
+- A SIEM connector of a customer receives only that customer's events; the operator's connectors
+  receive all events.
+- Sign-in names and e-mail addresses are unique across the whole installation. Report branding is
+  shared by all organisations.
+
+## External attack surface (EASM)
+
+Under Attack surface, add a domain you are authorized to assess. Discovery finds its subdomains in
+certificate-transparency logs (`EASM_CT_SOURCES`, default `crtsh,certspotter`) and, if chosen, by
+guessing common names (wildcard DNS is detected and ignored). Each host is resolved, and hosts that
+the scope allows are probed over HTTP and HTTPS (status, title, server). Discovery repeats every
+`interval_hours` (default 24); new hosts after the first run are notified and can be added to the
+asset inventory automatically. At most `EASM_MAX_HOSTS` (2000) hosts are kept per domain. Hosts
+outside the scope are listed but never probed or scanned.
+
+## Compliance packs
+
+Reports > Compliance maps findings of the last N days (default 90) to the controls of PCI DSS 4.0,
+ISO/IEC 27001:2022, NIST SP 800-53 r5, CIS Controls v8 and the OWASP Top 10 (2021). Each control is
+**fail** (open findings), **accepted risk** (only risk-accepted findings), **pass** (tested, nothing
+open), **not tested** (no scan covers it) or **manual** (a process control a scanner cannot check).
+The score counts pass and accepted risk over all tested controls. Export as JSON, CSV or PDF. A
+schedule can attach a pack so each scheduled scan produces its compliance report. A pack report is
+evidence for an assessor, not a certification.
+
+## Plugins
+
+See `plugins/README.md`. In short: administrators add declarative HTTP checks in the console, and
+Python plugins are folders in `./plugins` (mounted read-only at `/app/plugins`). A new or changed
+Python plugin is registered disabled; enabling it approves that exact file (SHA-256), and dedicated
+scanner nodes only run approved code. Every hook has a time limit (`PLUGIN_TIMEOUT_SECONDS`, 60) and
+a failing plugin never stops a scan.
+
 ## Persistent data
 
 Report branding and uploads live in the `vap_data` volume (`/app/app/data`). They are no longer

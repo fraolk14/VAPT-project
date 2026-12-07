@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
@@ -187,6 +188,46 @@ TICKET_SYNC_SECONDS = int(os.getenv("TICKET_SYNC_SECONDS", "900"))
 _last_ticket_sync = 0.0
 
 
+def attach_compliance_reports(db: Session, now: datetime | None = None) -> int:
+    """A scheduled scan with a compliance pack gets the pack's result for its target once it completes."""
+    from app.services.compliance_packs import PACK_IDS, evaluate
+    from app.services.notifications import notify
+    from app.services.tenancy import scoped_to
+
+    now = now or _now()
+    recent = (db.query(Scan).filter(Scan.status == "completed", Scan.finished_at >= now - timedelta(days=2))
+              .execution_options(all_tenants=True).all())
+    done = 0
+    for scan in recent:
+        meta = scan.engine_metadata or {}
+        pack = meta.get("compliance_pack")
+        if not pack or pack not in PACK_IDS or meta.get("compliance"):
+            continue
+        with scoped_to(db, scan.tenant_id):
+            report = evaluate(db, pack, targets=[scan.target], now=now)
+            summary = {"pack": pack, "pack_name": report["pack"]["name"], "generated_at": report["generated_at"],
+                       **report["summary"],
+                       "failing_controls": [c["id"] for c in report["controls"] if c["status"] == "fail"][:50]}
+            scan.engine_metadata = {**meta, "compliance": summary}
+            owner = None
+            if meta.get("scheduled_job_id"):
+                try:
+                    job = db.get(ScheduledScan, uuid.UUID(str(meta["scheduled_job_id"])))
+                    owner = job.created_by if job else None
+                except ValueError:
+                    owner = None
+            db.commit()
+            if owner:
+                score = summary["score"]
+                notify(db, [owner], kind="compliance.report", ref=str(scan.id),
+                       title=f"{summary['pack_name']}: {summary['fail']} failing control(s) on {scan.target}",
+                       body=f"Score {score}%." if score is not None else "No control could be tested by this scan.",
+                       severity="high" if summary["fail"] else "info",
+                       link=f"/compliance?pack={pack}&targets={scan.target}")
+        done += 1
+    return done
+
+
 def run_housekeeping() -> None:
     """Time-based workflow rules: reopen findings whose risk acceptance expired; follow ticket status."""
     global _last_ticket_sync
@@ -202,6 +243,11 @@ def run_housekeeping() -> None:
             run_due_discoveries()
         except Exception as exc:
             print(f"[scheduler] EASM discovery failed: {exc}")
+        try:
+            attach_compliance_reports(db)
+        except Exception as exc:
+            db.rollback()
+            print(f"[scheduler] compliance reports failed: {exc}")
         if TICKET_SYNC_SECONDS > 0 and time.monotonic() - _last_ticket_sync > TICKET_SYNC_SECONDS:
             _last_ticket_sync = time.monotonic()
             try:

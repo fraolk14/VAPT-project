@@ -132,6 +132,9 @@ def startup() -> None:
     from app.services.connectors import start_forwarder
 
     start_forwarder()
+    from app.services.plugins import load_all
+
+    load_all()  # plugins directory: new or changed plugins are registered disabled
     db = SessionLocal()
     try:
         seed_demo_data(db)

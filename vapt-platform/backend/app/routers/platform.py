@@ -37,38 +37,128 @@ def list_plugins(db: Session = Depends(get_db), current_user: User = Depends(get
     return db.query(PluginRegistration).order_by(PluginRegistration.created_at.desc()).all()
 
 
+def _plugin_audit(db: Session, user: User, action: str, plugin: PluginRegistration, details: dict | None = None) -> None:
+    from app.models.finding import AuditLog
+
+    db.add(AuditLog(actor=user.username, action=action, resource_type="plugin", resource_id=str(plugin.id),
+                    outcome="success", details={"name": plugin.name, "type": plugin.plugin_type, **(details or {})}))
+
+
+def _get_plugin(db: Session, plugin_id: str) -> PluginRegistration:
+    try:
+        plugin = db.get(PluginRegistration, uuid.UUID(str(plugin_id)))
+    except ValueError:
+        plugin = None
+    if not plugin:
+        raise HTTPException(status_code=404, detail="Plugin not found")
+    return plugin
+
+
 @router.post("/plugins", response_model=PluginResponse)
 def register_plugin(
     payload: PluginCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    """Add a declarative HTTP check. Python plugins are installed in the plugins directory instead."""
+    from app.services.plugins import PluginError, validate_http_check
+
     enforce_roles(current_user, "admin")
+    if payload.plugin_type != "http_check":
+        raise HTTPException(status_code=400, detail="Only http_check plugins can be added here. Python plugins are "
+                                                    "installed in the plugins directory on the server (see docs).")
+    template = payload.config.get("template") if "template" in payload.config else payload.config
+    try:
+        clean = validate_http_check({"name": payload.name, **(template or {})})
+    except (PluginError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if db.query(PluginRegistration).filter(PluginRegistration.name == clean["name"]).first():
+        raise HTTPException(status_code=400, detail="A plugin with this name already exists.")
     plugin = PluginRegistration(
-        name=payload.name,
-        plugin_type=payload.plugin_type,
-        version=payload.version,
-        entrypoint=payload.entrypoint,
-        capabilities=payload.capabilities,
-        config=payload.config,
+        name=clean["name"],
+        plugin_type="http_check",
+        version=payload.version or "1.0.0",
+        entrypoint="http_check",
+        capabilities=["check_web"],
+        config={"template": clean, "created_by": current_user.username},
         enabled=True,
     )
     db.add(plugin)
+    db.flush()
+    _plugin_audit(db, current_user, "plugin.create", plugin)
     db.commit()
     db.refresh(plugin)
     return plugin
+
+
+@router.post("/plugins/rescan")
+def rescan_plugins(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Look for new or changed Python plugins in the plugins directory."""
+    from app.services.plugins import discover
+
+    enforce_roles(current_user, "admin")
+    return {"plugins": discover(db)}
 
 
 @router.post("/plugins/{plugin_id}/toggle", response_model=PluginResponse)
 def toggle_plugin(plugin_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    from app.services.plugins import loaded_names
+
     enforce_roles(current_user, "admin")
-    plugin = db.get(PluginRegistration, plugin_id)
-    if not plugin:
-        raise HTTPException(status_code=404, detail="Plugin not found")
+    plugin = _get_plugin(db, plugin_id)
+    if not plugin.enabled and plugin.plugin_type == "python" and plugin.name not in loaded_names():
+        raise HTTPException(status_code=409, detail="This plugin is not loaded (missing or failed to load). "
+                                                    "Fix it in the plugins directory and rescan.")
     plugin.enabled = not plugin.enabled
+    if plugin.enabled and plugin.plugin_type == "python":
+        cfg = dict(plugin.config or {})
+        cfg.pop("note", None)
+        cfg["approved_sha256"] = cfg.get("sha256")
+        cfg["approved_by"] = current_user.username
+        plugin.config = cfg
+    _plugin_audit(db, current_user, "plugin.enable" if plugin.enabled else "plugin.disable", plugin)
     db.commit()
     db.refresh(plugin)
     return plugin
+
+
+@router.delete("/plugins/{plugin_id}")
+def delete_plugin(plugin_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    enforce_roles(current_user, "admin")
+    plugin = _get_plugin(db, plugin_id)
+    if plugin.plugin_type == "python":
+        raise HTTPException(status_code=400, detail="Remove a Python plugin from the plugins directory; "
+                                                    "disable it here to stop it running.")
+    _plugin_audit(db, current_user, "plugin.delete", plugin)
+    db.delete(plugin)
+    db.commit()
+    return {"deleted": True}
+
+
+@router.post("/plugins/{plugin_id}/test")
+def test_plugin(plugin_id: str, payload: dict, db: Session = Depends(get_db),
+                current_user: User = Depends(get_current_user)):
+    """Run an HTTP check once against an in-scope URL and show what it would report."""
+    from app.services.plugins import PluginError, run_http_check, scoped_http
+    from app.services.scope import assert_scan_allowed
+
+    enforce_roles(current_user, "admin")
+    plugin = _get_plugin(db, plugin_id)
+    if plugin.plugin_type != "http_check":
+        raise HTTPException(status_code=400, detail="Only HTTP checks can be tested here; Python plugins run in scans.")
+    url = str((payload or {}).get("url") or "").strip()
+    assert_scan_allowed(db, url, actor=current_user.username, tool="plugin")
+    try:
+        http = scoped_http(url)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    try:
+        results = run_http_check(plugin.config["template"], url, http)
+    except PluginError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _plugin_audit(db, current_user, "plugin.test", plugin, {"url": url, "matched": bool(results)})
+    db.commit()
+    return {"matched": bool(results), "findings": results}
 
 
 def _visible_keys(db: Session, current_user: User):
