@@ -121,15 +121,26 @@ function App() {
       return;
     }
 
-    api
+    // Only a rejected token ends the session. While the API restarts (502/503) or the network
+    // drops, keep the token and retry for about 30 seconds instead of signing the user out.
+    const checkSession = (attempt) => api
       .get("/auth/me")
       .then((response) => {
         setAuthState({ status: "authenticated", user: response.data, error: "", awaitingMfa: false });
       })
-      .catch(() => {
-        window.localStorage.removeItem("vapt_token");
-        setAuthState({ status: "anonymous", user: null, error: "", awaitingMfa: false, step: null });
+      .catch((err) => {
+        const status = err?.response?.status;
+        if (status !== 401 && status !== 403 && attempt < 10) {
+          window.setTimeout(() => checkSession(attempt + 1), 3000);
+          return;
+        }
+        if (status === 401 || status === 403) window.localStorage.removeItem("vapt_token");
+        setAuthState({
+          status: "anonymous", user: null, awaitingMfa: false, step: null,
+          error: status === 401 || status === 403 ? "" : "Can't reach the VAP server right now. Try again in a moment.",
+        });
       });
+    checkSession(0);
     // finishSsoCallback is defined below and only reads stable helpers.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

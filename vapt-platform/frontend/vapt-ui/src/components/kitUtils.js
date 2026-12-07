@@ -16,6 +16,19 @@ export const fmtAgo = (iso) => {
   return `${Math.round(s / 86400)} d ago`;
 };
 
+/** "YYYY-MM-DD" from a date input -> ISO timestamp for the end of that day in the user's time zone. */
+export function endOfLocalDay(day) {
+  return day ? new Date(`${day}T23:59:59`).toISOString() : null;
+}
+
+/** ISO timestamp -> "YYYY-MM-DD" in the user's time zone (for date inputs). */
+export function localDay(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export function isAdmin(user) {
   return String(user?.role || "").toLowerCase() === "admin";
 }

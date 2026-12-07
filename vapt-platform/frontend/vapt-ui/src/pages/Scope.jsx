@@ -2,7 +2,7 @@ import { useState } from "react";
 
 import api from "../api/client";
 import { Check, ConfirmButton, Empty, Field, Forbidden, Notice, Page, Panel, Status } from "../components/kit";
-import { fmtTime, isAdmin, isOperatorOrg, useLoad, useNotice } from "../components/kitUtils";
+import { endOfLocalDay, fmtTime, isAdmin, isOperatorOrg, localDay, useLoad, useNotice } from "../components/kitUtils";
 
 const KIND_HINT = {
   network: "IP address or CIDR range, e.g. 10.20.0.0/16",
@@ -20,7 +20,7 @@ function toForm(entry) {
     ...blank, ...entry,
     owner: entry.owner || "", authorization_ref: entry.authorization_ref || "", notes: entry.notes || "",
     window_start_hour: entry.window_start_hour ?? "", window_end_hour: entry.window_end_hour ?? "",
-    expires_at: entry.expires_at ? entry.expires_at.slice(0, 10) : "",
+    expires_at: localDay(entry.expires_at),
   };
 }
 
@@ -30,7 +30,7 @@ function toBody(form) {
     name: form.name.trim(), kind: form.kind, value: form.value.trim(), include_subdomains: form.include_subdomains,
     owner: form.owner.trim() || null, authorization_ref: form.authorization_ref.trim() || null, notes: form.notes.trim() || null,
     window_start_hour: hour(form.window_start_hour), window_end_hour: hour(form.window_end_hour),
-    expires_at: form.expires_at ? `${form.expires_at}T23:59:59Z` : null, enabled: form.enabled,
+    expires_at: endOfLocalDay(form.expires_at), enabled: form.enabled,
   };
 }
 

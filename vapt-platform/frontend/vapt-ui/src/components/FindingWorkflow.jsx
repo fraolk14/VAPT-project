@@ -4,14 +4,13 @@ import { useState } from "react";
 
 import api from "../api/client";
 import { ConfirmButton, Field, Notice, Panel, Status } from "./kit";
-import { canOperate, fmtAgo, fmtTime, isAdmin, useLoad, useNotice } from "./kitUtils";
+import { canOperate, endOfLocalDay, fmtAgo, fmtTime, isAdmin, localDay, useLoad, useNotice } from "./kitUtils";
 
 const STATUS_TONE = { open: "bad", in_progress: "warn", resolved: "ok", false_positive: "warn", risk_accepted: "warn" };
 const STATUS_LABEL = { open: "Open", in_progress: "In progress", resolved: "Resolved", false_positive: "False positive", risk_accepted: "Risk accepted" };
 
 function inDays(n) {
-  const d = new Date(Date.now() + n * 86400000);
-  return d.toISOString().slice(0, 10);
+  return localDay(new Date(Date.now() + n * 86400000).toISOString());
 }
 
 function RiskAcceptance({ finding, admin, run, onChange }) {
@@ -20,7 +19,8 @@ function RiskAcceptance({ finding, admin, run, onChange }) {
   const accept = (e) => {
     e.preventDefault();
     run(() => api.patch(`/findings/${finding.id}`, {
-      status: "risk_accepted", risk_reason: form.reason.trim(), risk_expires_at: `${form.expires}T23:59:59Z`,
+      status: "risk_accepted", risk_reason: form.reason.trim(),
+      risk_expires_at: endOfLocalDay(form.expires),
     }), "Risk accepted. The finding reopens automatically when the acceptance expires.").then((r) => r && onChange());
   };
   return (
