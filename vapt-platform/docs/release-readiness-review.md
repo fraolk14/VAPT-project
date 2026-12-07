@@ -11,7 +11,7 @@ Severity scale: **Critical** = exploitable account or system compromise. **High*
 ## 0. Status after the fix branch (2026-12-07, not deployed)
 
 All review items and the "next" and "later" features below are implemented on branch
-`claude/festive-morse-939b2b` with unit tests (backend suite: 231 tests, all passing in a clean
+`claude/festive-morse-939b2b` with unit tests (backend suite: 232 tests, all passing in a clean
 Python 3.11 container). Nothing has been deployed. Sections 1–7 are the original review, kept for
 reference.
 
@@ -35,6 +35,7 @@ reference.
 | M9 Build hygiene | Fixed: images pinned by digest, `npm ci`, CI workflow, failing test fixed. Alembic still to adopt | `e4fbf72`, this commit |
 | M10 Scale | Partly fixed: durable worker queue, streamed mobile uploads, filtered/paged findings API. The ~30 dashboard summaries still load findings into memory (see below) | `8475e37`, this commit |
 | Low items | Fixed: dead code removed, download-link endpoint removed (it bypassed tenant filtering), access-code default refused, ipify optional (`PUBLIC_IP`, `PUBLIC_IP_LOOKUP=off`), DevSecOps de-duplication/severity validation/SARIF/pass-fail gate, `/scans/jobs` removed, Elasticsearch on localhost. `passlib` remains | `9f47b07`, `e4fbf72`, this commit |
+| Found in the local smoke test | Fixed: the DevSecOps ingest endpoint was mounted behind user sign-in (also on `main`), so CI jobs with only the hook secret got 401. It now has its own router, and a test runs it through the real app | this branch |
 | Next version | Done: authenticated scanning, scope module, Jira/ServiceNow, risk acceptance and comments, schedules UI, worker queue, delta reports | `543e033`, `9f47b07`, `5f380e4`, `7febda9`, `8475e37`, `791de79` |
 | Later | Done: multi-tenancy, distributed scanner nodes, SIEM (Splunk HEC, syslog/CEF), EASM, compliance packs, plugin SDK | `352d11c`, `8475e37`, `5f380e4`, `791de79` |
 

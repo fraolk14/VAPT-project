@@ -32,6 +32,9 @@ from app.services.platform import (
 from app.services.security import enforce_roles, get_current_user, normalize_role
 
 router = APIRouter(prefix="/platform", tags=["Platform"])
+# CI pipelines post here with their hook secret (X-Hook-Token) instead of a user session, so this
+# router is mounted without the signed-in dependency (see main.py).
+ingest_router = APIRouter(prefix="/platform", tags=["Platform"])
 MAX_INGEST_BYTES = int(os.getenv("DEVSECOPS_MAX_REPORT_MB", "25")) * 1024 * 1024
 
 
@@ -254,7 +257,7 @@ def list_devsecops_events(db: Session = Depends(get_db), current_user: User = De
     return db.query(DevSecOpsEvent).order_by(DevSecOpsEvent.created_at.desc()).limit(50).all()
 
 
-@router.post("/devsecops/ingest/{hook_id}", response_model=DevSecOpsEventResponse)
+@ingest_router.post("/devsecops/ingest/{hook_id}", response_model=DevSecOpsEventResponse)
 async def ingest_devsecops_event(
     hook_id: str,
     request: Request,

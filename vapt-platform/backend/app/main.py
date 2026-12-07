@@ -80,6 +80,8 @@ ADMIN_ONLY = [Depends(require_admin)]
 PREFIXES_ALL = ("", "/api", "/api/v1")
 
 app.include_router(auth_router.router)
+# DevSecOps ingest authenticates with the hook's own secret (X-Hook-Token), not a user session.
+app.include_router(platform_router.ingest_router)
 for _prefix in PREFIXES_ALL:
     app.include_router(agent_router.router, prefix=_prefix)
     app.include_router(asset_router.router, prefix=_prefix, dependencies=SIGNED_IN)

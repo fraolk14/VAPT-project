@@ -33,7 +33,8 @@ class SeverityTests(unittest.TestCase):
 
 class PipelineGateTests(unittest.TestCase):
     def setUp(self):
-        self.client, self.Session = make_client(auth_router.router, platform_router.router, extra_tables=TABLES)
+        self.client, self.Session = make_client(auth_router.router, platform_router.router, platform_router.ingest_router,
+                                                extra_tables=TABLES)
         add_user(self.Session, "admin1", role="admin")
         h = {"Authorization": "Bearer " + self.client.post(
             "/auth/login", data={"username": "admin1", "password": PW}).json()["access_token"]}
@@ -137,6 +138,41 @@ class PipelineGateTests(unittest.TestCase):
         self.assertEqual((gate["new"], gate["still_open"], gate["fixed"]), (0, 1, 1))
         self.assertFalse(gate["passed"])  # default fail_on=high
         self.assertEqual(gate["blocking_findings"][0]["location"], "app/db.py:40")
+
+
+class IngestWiringTests(unittest.TestCase):
+    def test_real_app_accepts_the_hook_token_without_a_session(self):
+        """main.py mounts every other /platform route behind sign-in; ingest must stay reachable for CI."""
+        from unittest import mock
+
+        from fastapi.testclient import TestClient
+
+        from app.database import Base, get_db
+        from app.services.platform import create_devsecops_hook
+        from tests.auth_testkit import make_db
+
+        with mock.patch.object(Base.metadata, "create_all"):  # main.py creates tables at import time
+            from app.main import app
+        Session = make_db(TABLES)
+        db = Session()
+        hook, secret = create_devsecops_hook(db, "ci", "github", "shop", "https://shop.example", {})
+        db.close()
+
+        def _db():
+            s = Session()
+            try:
+                yield s
+            finally:
+                s.close()
+
+        app.dependency_overrides[get_db] = _db
+        self.addCleanup(app.dependency_overrides.pop, get_db, None)
+        client = TestClient(app)
+        r = client.post(f"/platform/devsecops/ingest/{hook.id}", json={"findings": []}, headers={"X-Hook-Token": secret})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["gate"]["passed"])
+        self.assertEqual(client.post(f"/platform/devsecops/ingest/{hook.id}", json={}, headers={"X-Hook-Token": "x"}).status_code, 401)
+        self.assertEqual(client.get("/platform/devsecops/hooks").status_code, 401)
 
 
 if __name__ == "__main__":
