@@ -35,7 +35,7 @@ reference.
 | M9 Build hygiene | Fixed: images pinned by digest, `npm ci`, CI workflow, failing test fixed. Alembic still to adopt | `e4fbf72`, this commit |
 | M10 Scale | Partly fixed: durable worker queue, streamed mobile uploads, filtered/paged findings API. The ~30 dashboard summaries still load findings into memory (see below) | `8475e37`, this commit |
 | Low items | Fixed: dead code removed, download-link endpoint removed (it bypassed tenant filtering), access-code default refused, ipify optional (`PUBLIC_IP`, `PUBLIC_IP_LOOKUP=off`), DevSecOps de-duplication/severity validation/SARIF/pass-fail gate, `/scans/jobs` removed, Elasticsearch on localhost. `passlib` remains | `9f47b07`, `e4fbf72`, this commit |
-| Found in the local smoke test | Fixed: the DevSecOps ingest endpoint was mounted behind user sign-in (also on `main`), so CI jobs with only the hook secret got 401. It now has its own router, and a test runs it through the real app | this branch |
+| Found in the local smoke test | Fixed: the DevSecOps ingest endpoint was mounted behind user sign-in (also on `main`), so CI jobs with only the hook secret got 401. It now has its own router, and a test runs it through the real app. Also fixed: a page opened while the API restarted signed the user out (any failed `/auth/me` dropped the token), and expiry dates were stored as 23:59 UTC (shown as the next morning east of UTC) | `3fab1f6`, `cf7cbda` |
 | Next version | Done: authenticated scanning, scope module, Jira/ServiceNow, risk acceptance and comments, schedules UI, worker queue, delta reports | `543e033`, `9f47b07`, `5f380e4`, `7febda9`, `8475e37`, `791de79` |
 | Later | Done: multi-tenancy, distributed scanner nodes, SIEM (Splunk HEC, syslog/CEF), EASM, compliance packs, plugin SDK | `352d11c`, `8475e37`, `5f380e4`, `791de79` |
 
@@ -57,6 +57,8 @@ reference.
   - Group names are unique across organisations.
   - Plugin findings are not re-created when a scan's findings are re-ingested.
   - `passlib` is unmaintained; it works with the pinned `bcrypt`, but plan a move.
+  - Without the trailing slash, FastAPI's redirect for a collection path such as `/api/schedules` drops the `/api` prefix and switches to `http://`. The UI always sends the slash; API clients must too.
+  - `docker compose down -v` would also try to delete the shared Greenbone socket volume, which the compose file names. Remove volumes individually instead.
   - DevSecOps findings recorded before this change have no fingerprint. They are not matched by
     later runs, so resolve them by hand once.
 
