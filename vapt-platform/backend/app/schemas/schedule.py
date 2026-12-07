@@ -49,7 +49,16 @@ class ScheduledScanCreate(BaseModel):
         unknown = set(value or {}) - allowed
         if unknown:
             raise ValueError(f"Unsupported schedule option(s): {', '.join(sorted(unknown))}")
-        return value or {}
+        value = dict(value or {})
+        if "node_label" in value:
+            from app.schemas.scan import _node_label
+
+            label = _node_label(value.get("node_label"))
+            if label:
+                value["node_label"] = label
+            else:
+                value.pop("node_label")
+        return value
 
 
 class ScheduledScanResponse(BaseModel):

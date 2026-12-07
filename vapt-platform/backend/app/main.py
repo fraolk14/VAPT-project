@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from app.database import Base, SessionLocal, engine, get_db
-from app.models import ai, alert, asset, auth, connector, credential, finding, operations, platform, scan, schedule, scope, tenant, user, vulnerability
+from app.models import ai, alert, asset, auth, connector, credential, finding, operations, platform, scan, scanner, schedule, scope, tenant, user, vulnerability
 from app.routers import agent as agent_router
 from app.routers import ai as ai_router
 from app.routers import alerts as alerts_router
@@ -24,6 +24,7 @@ from app.routers import platform as platform_router
 from app.routers import posture as posture_router
 from app.routers import reports as reports_router
 from app.routers import scan as scan_router
+from app.routers import scanners as scanners_router
 from app.routers import schedule as schedule_router
 from app.routers import scope as scope_router
 from app.routers import shadow_it as shadow_it_router
@@ -33,7 +34,6 @@ from app.routers import threat_intelligence as threat_intelligence_router
 from app.routers import vulnerability as vulnerability_router
 from app.services.bootstrap import ensure_runtime_schema
 from app.services.demo_seed import seed_demo_data
-from app.services.orchestrator import resume_inflight_scans
 from app.services.scheduler import start_scheduler
 from app.services.security import get_current_user, require_admin
 
@@ -100,6 +100,7 @@ for _router in (
     scope_router,
     credentials_router,
     connectors_router,
+    scanners_router,
     alerts_router,
     platform_router,
     operations_router,
@@ -132,7 +133,19 @@ def startup() -> None:
         seed_demo_data(db)
     finally:
         db.close()
-    resume_inflight_scans()
+    # Scans run on scanner nodes that claim them from the queue. "embedded" makes this API process
+    # one of them (interrupted scans are resumed from the queue); "off" leaves scanning to the
+    # dedicated `scanner` service.
+    from app.services.scan_queue import start_node
+
+    start_node(os.getenv("SCANNER_MODE", "embedded").strip().lower() or "embedded")
+
+
+@app.on_event("shutdown")
+def shutdown() -> None:
+    from app.services.scan_queue import stop_node
+
+    stop_node()  # hand running scans back to the queue so the next start resumes them at once
 
 
 @app.get("/health")

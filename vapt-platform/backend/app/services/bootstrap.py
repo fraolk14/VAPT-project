@@ -413,6 +413,14 @@ def ensure_runtime_schema() -> None:
         "ALTER TABLE scheduled_scans ADD COLUMN IF NOT EXISTS last_status VARCHAR",
         "ALTER TABLE scheduled_scans ADD COLUMN IF NOT EXISTS last_message TEXT",
         "ALTER TABLE scheduled_scans ADD COLUMN IF NOT EXISTS last_scan_id VARCHAR",
+        # Scan queue: which scanner node holds the scan, until when, and where it may run.
+        "ALTER TABLE scans ADD COLUMN IF NOT EXISTS claimed_by VARCHAR",
+        "ALTER TABLE scans ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ",
+        "ALTER TABLE scans ADD COLUMN IF NOT EXISTS node_label VARCHAR",
+        "ALTER TABLE scans ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE scans ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 0",
+        "CREATE INDEX IF NOT EXISTS ix_scans_claimed_by ON scans (claimed_by)",
+        "UPDATE scans SET node_label = engine_metadata->>'node_label' WHERE node_label IS NULL AND engine_metadata->>'node_label' IS NOT NULL",
         "UPDATE assets SET asset_name = hostname WHERE (asset_name IS NULL OR asset_name = '') AND hostname IS NOT NULL",
         """
         UPDATE findings f

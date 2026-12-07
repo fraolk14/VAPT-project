@@ -65,6 +65,35 @@ Copy the dumps off the server, together with `.env`. Stored secrets (SSO client 
 credentials, connector tokens) are encrypted with `DATA_ENCRYPTION_KEY` (or with a key derived
 from `JWT_SECRET`), so the dumps cannot be used without it.
 
+## Scan queue and scanner nodes
+
+Every scan goes into a queue in the database. Scanner nodes take scans from the queue and run them.
+A node runs at most `SCANNER_MAX_CONCURRENT` scans at a time (default 3). Scans start in priority
+order, then oldest first. Under Scanners, analysts can raise or lower a waiting scan's priority.
+
+- By default the API process is a scanner node too (`SCANNER_MODE=embedded`). Small installations
+  need nothing else.
+- To add capacity, start dedicated nodes: `docker compose --profile scanners up -d --scale
+  scanner=2`. To leave all scanning to the dedicated nodes, set `SCANNER_MODE=off` on the API.
+- A scan with a node label (for example a scan of a segmented network) runs only on a node whose
+  `SCANNER_LABELS` contains that label. A node with `SCANNER_ONLY_LABELED=true` takes only labeled
+  scans. If no online node can take a waiting scan, the Scanners page shows why.
+- A node that stops normally hands its scans back to the queue at once. If a node dies, another
+  node takes its scans over after `SCAN_LEASE_SECONDS` (default 120 seconds). A scan is retried at
+  most `SCAN_MAX_ATTEMPTS` times (default 3). A scan that last started more than
+  `RESUME_MAX_AGE_HOURS` ago (default 6) is not resumed. A scan that waited more than
+  `SCAN_QUEUE_MAX_WAIT_HOURS` (default 24) without starting is failed.
+- Before a node starts a scan, it checks the target against the authorized scan scope again,
+  because the scope may have changed while the scan waited.
+- To stop a node from taking new scans, drain it. It finishes the scans it is running.
+
+A node at another site runs the same image with `python -m app.scanner_node`. It needs the same
+`.env` secrets (`DATA_ENCRYPTION_KEY`, or else the same `JWT_SECRET`). It also needs a
+`DATABASE_URL` that reaches this database. Never publish Postgres on the internet: connect the
+node through a VPN (for example WireGuard) or an SSH tunnel. Use a strong database password and
+`sslmode=require`. Scanner nodes are trusted parts of the platform, because they read and write
+the database directly.
+
 ## Connectors (tickets and SIEM)
 
 Administrators add connectors under Connectors. Tokens and passwords are encrypted with

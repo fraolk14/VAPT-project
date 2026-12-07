@@ -30,6 +30,37 @@ services:
       - redis
       - mailpit
 
+  # Dedicated scanner nodes (optional): `docker compose --profile scanners up -d --scale scanner=2`.
+  # They claim scans from the database queue; the API keeps scanning too unless SCANNER_MODE=off.
+  # A node elsewhere (e.g. inside a segmented network) runs the same image with SCANNER_LABELS set and a
+  # DATABASE_URL that reaches this database over a VPN or tunnel. See docs/operations.md.
+  scanner:
+    build: ./backend
+    profiles: ["scanners"]
+    command: ["python", "-m", "app.scanner_node"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://vapt:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-vaptdb}
+      REDIS_URL: redis://redis:6379/0
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      # Must match the API: stored scan credentials are decrypted with a key derived from it
+      # (unless DATA_ENCRYPTION_KEY is set).
+      JWT_SECRET: ${JWT_SECRET:-development-secret-change-me}
+      ENV: ${ENV:-production}
+      SCANNER_LABELS: ${SCANNER_LABELS:-}
+      SCANNER_MAX_CONCURRENT: ${SCANNER_MAX_CONCURRENT:-3}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - greenbone_gvmd_socket:/run/gvmd:ro
+      - vap_data:/app/app/data
+    stop_grace_period: 30s
+    depends_on:
+      - db
+      - api
+    restart: unless-stopped
+
   frontend:
     build:
       context: ./frontend/vapt-ui

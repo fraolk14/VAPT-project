@@ -29,6 +29,12 @@ class Scan(Base):
     started_at = Column(DateTime(timezone=True))
     finished_at = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    # Scan queue (services/scan_queue.py): the scanner node that holds the scan and until when.
+    claimed_by = Column(String, nullable=True, index=True)
+    lease_expires_at = Column(DateTime(timezone=True), nullable=True)
+    node_label = Column(String, nullable=True)  # run only on scanner nodes carrying this label
+    attempts = Column(Integer, nullable=False, default=0)
+    priority = Column(Integer, nullable=False, default=0)
 
 
 class ScanTarget(Base):

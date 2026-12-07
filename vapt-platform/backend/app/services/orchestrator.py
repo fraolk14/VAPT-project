@@ -51,6 +51,9 @@ def _mock_results(scan: Scan) -> list[dict[str, Any]]:
 
 
 def create_scan(db: Session, scan: Scan) -> Scan:
+    label = str((scan.engine_metadata or {}).get("node_label") or "").strip()
+    if label and not scan.node_label:
+        scan.node_label = label[:60]
     db.add(scan)
     db.commit()
     db.refresh(scan)
@@ -1235,7 +1238,7 @@ def _background_openvas_worker(scan_id: str) -> None:
             db = SessionLocal()
             try:
                 scan = db.get(Scan, scan_id)
-                if not scan:
+                if not scan or _lost_claim(scan):
                     return
 
                 report_retry_pending = bool((scan.engine_metadata or {}).get("report_retry_pending"))
@@ -1275,6 +1278,52 @@ def _background_openvas_worker(scan_id: str) -> None:
     finally:
         with _worker_lock:
             _active_workers.discard(scan_id)
+
+
+def _lost_claim(scan: Scan) -> bool:
+    from app.services import scan_queue
+
+    if scan_queue.lost_claim(scan):
+        print(f"[orchestrator] Scan {scan.id} is now held by {scan.claimed_by}; stopping the local worker.", flush=True)
+        return True
+    return False
+
+
+_paused_local: set[str] = set()
+
+
+def _local_web_checks(scan_id: str, action: str) -> None:
+    """Pause/resume the web check processes of a scan running on this node. pause_scan() does this
+    directly when the request lands on the same process; on a dedicated node the worker does it when
+    it sees the new status."""
+    if (action == "pause") == (scan_id in _paused_local):
+        return
+    from app.services import web_pipeline as wp
+
+    try:
+        getattr(wp, f"{action}_background_checks")(scan_id)
+    except Exception as exc:
+        print(f"[orchestrator] Could not {action} web checks of {scan_id}: {exc}", flush=True)
+    if action == "pause":
+        _paused_local.add(scan_id)
+    else:
+        _paused_local.discard(scan_id)
+
+
+def _stop_local_checks_if_cancelled(scan_id: str) -> None:
+    _paused_local.discard(scan_id)
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_id)
+        if scan is not None and scan.status == "cancelled":
+            from app.services import web_pipeline as wp
+
+            wp.resume_background_checks(scan_id)
+            wp.cancel_background_checks(scan_id)
+    except Exception as exc:
+        print(f"[orchestrator] Could not stop web checks of {scan_id}: {exc}", flush=True)
+    finally:
+        db.close()
 
 
 def _prepare_web_auth(db: Session, scan: Scan) -> bool:
@@ -1339,13 +1388,15 @@ def _background_zap_worker(scan_id: str) -> None:
             db = SessionLocal()
             try:
                 scan = db.get(Scan, scan_id)
-                if not scan:
+                if not scan or _lost_claim(scan):
                     return
                 if scan.status in {"completed", "failed", "cancelled"}:
                     return
                 if scan.status == "paused":
+                    _local_web_checks(scan_id, "pause")
                     time.sleep(5)
                     continue
+                _local_web_checks(scan_id, "resume")
                 if not auth_ready:
                     if not _prepare_web_auth(db, scan):
                         return
@@ -1385,6 +1436,7 @@ def _background_zap_worker(scan_id: str) -> None:
     finally:
         with _worker_lock:
             _active_workers.discard(scan_id)
+        _stop_local_checks_if_cancelled(scan_id)
         _cleanup_web_auth(scan_id)
 
 
@@ -1394,7 +1446,7 @@ def _background_mobsf_worker(scan_id: str) -> None:
             db = SessionLocal()
             try:
                 scan = db.get(Scan, scan_id)
-                if not scan:
+                if not scan or _lost_claim(scan):
                     return
                 if scan.status in {"completed", "failed", "cancelled"}:
                     return
@@ -1440,33 +1492,19 @@ def _background_mobsf_worker(scan_id: str) -> None:
 
 
 def enqueue_openvas_scan(scan_id: str) -> None:
-    with _worker_lock:
-        if scan_id in _active_workers:
-            return
-        _active_workers.add(scan_id)
+    """The scan is already stored as queued/waiting: wake this process's scanner node so it claims
+    it now. Dedicated scanner nodes find it at their next poll (services/scan_queue.py)."""
+    from app.services import scan_queue
 
-    worker = threading.Thread(
-        target=_background_openvas_worker,
-        args=(scan_id,),
-        daemon=True,
-        name=f"openvas-scan-{scan_id}",
-    )
-    worker.start()
+    scan_queue.nudge()
 
 
 def enqueue_mobsf_scan(scan_id: str) -> None:
-    with _worker_lock:
-        if scan_id in _active_workers:
-            return
-        _active_workers.add(scan_id)
+    """The scan is already stored as queued/waiting: wake this process's scanner node so it claims
+    it now. Dedicated scanner nodes find it at their next poll (services/scan_queue.py)."""
+    from app.services import scan_queue
 
-    worker = threading.Thread(
-        target=_background_mobsf_worker,
-        args=(scan_id,),
-        daemon=True,
-        name=f"mobsf-scan-{scan_id}",
-    )
-    worker.start()
+    scan_queue.nudge()
 
 
 def _engine_control(scan: Scan, action: str) -> list[str]:
@@ -1528,11 +1566,13 @@ def resume_scan(db: Session, scan: Scan, actor: str | None = None) -> Scan:
     else:
         message = None if remote_task_id else "Network engine resumed. Dual-engine scan running in background."
     engine = _engine_control(scan, "resume")
+    scan.attempts = 0
+    scan.engine_metadata = {**(scan.engine_metadata or {}), "resumed_at": datetime.now(timezone.utc).isoformat()}
     _set_scan_state(db, scan, status=next_status, error_message=message)
     _append_audit_log(db, scan, "scan.resume", {"tool": scan.tool, "target": scan.target, "engine": engine}, actor=actor)
 
-    # A worker that is still alive (sleeping while paused) picks the scan up again; the enqueue calls
-    # below are no-ops then and only start a worker when none is running (e.g. after an API restart).
+    # A worker that is still alive (sleeping while paused) picks the scan up again. Otherwise the scan
+    # queue hands it to a scanner node (the enqueue calls only wake the local node).
     if scan.tool in {"openvas", "nmap"}:
         enqueue_openvas_scan(str(scan.id))
     elif scan.tool == "zap":
@@ -1584,59 +1624,32 @@ def cancel_scan(db: Session, scan: Scan, actor: str | None = None) -> Scan:
 
 
 def enqueue_zap_scan(scan_id: str) -> None:
+    """The scan is already stored as queued/waiting: wake this process's scanner node so it claims
+    it now. Dedicated scanner nodes find it at their next poll (services/scan_queue.py)."""
+    from app.services import scan_queue
+
+    scan_queue.nudge()
+
+
+_WORKERS = {"openvas": "_background_openvas_worker", "zap": "_background_zap_worker",
+            "mobsf": "_background_mobsf_worker"}
+
+
+def _run_claimed(worker, scan_id: str) -> None:
+    try:
+        worker(scan_id)
+    finally:
+        from app.services import scan_queue
+
+        scan_queue.release(scan_id)
+
+
+def start_worker(tool: str, scan_id: str) -> bool:
+    """Run a claimed scan in a background thread of this process. False if one already runs it."""
+    worker = globals()[_WORKERS[tool]]
     with _worker_lock:
         if scan_id in _active_workers:
-            return
+            return False
         _active_workers.add(scan_id)
-
-    worker = threading.Thread(
-        target=_background_zap_worker,
-        args=(scan_id,),
-        daemon=True,
-        name=f"zap-scan-{scan_id}",
-    )
-    worker.start()
-
-
-RESUME_MAX_AGE_HOURS = int(os.getenv("RESUME_MAX_AGE_HOURS", "6"))
-
-
-def resume_inflight_scans() -> int:
-    """Re-attach background workers to scans left in flight by an API restart (e.g. a deploy).
-
-    Without this, scans that were running when the container restarted stay "running" forever.
-    """
-    db = SessionLocal()
-    try:
-        inflight = (
-            db.query(Scan)
-            .filter(Scan.status.in_(["waiting", "queued", "running"]))
-            .all()
-        )
-        resumed = 0
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=RESUME_MAX_AGE_HOURS)
-        for scan in inflight:
-            created = scan.created_at
-            if created is not None and created.tzinfo is None:
-                created = created.replace(tzinfo=timezone.utc)
-            if created is None or created < cutoff:
-                # Too old to resume safely (it may target a host that is no longer authorized).
-                scan.status = "failed"
-                scan.error_message = "Interrupted by a platform restart and not resumed (older than the resume window). Re-run it if still needed."
-                db.commit()
-                continue
-            tool = (scan.tool or "").lower()
-            if tool == "zap":
-                enqueue_zap_scan(str(scan.id))
-            elif tool == "mobsf":
-                enqueue_mobsf_scan(str(scan.id))
-            elif tool == "openvas":
-                enqueue_openvas_scan(str(scan.id))
-            else:
-                continue
-            resumed += 1
-        if resumed:
-            print(f"[orchestrator] Resumed {resumed} in-flight scan(s) after restart.", flush=True)
-        return resumed
-    finally:
-        db.close()
+    threading.Thread(target=_run_claimed, args=(worker, scan_id), daemon=True, name=f"{tool}-scan-{scan_id}").start()
+    return True
