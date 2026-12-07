@@ -19,6 +19,7 @@ from app.schemas.operations import (
     MonitoringRuleResponse,
     SecurityIncidentResponse,
     TenantCreate,
+    TenantUpdate,
     TenantResponse,
 )
 from app.services.operations import (
@@ -35,7 +36,8 @@ router = APIRouter(prefix="/operations", tags=["Operations"])
 
 @router.get("/tenants", response_model=list[TenantResponse])
 def list_tenants(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    enforce_roles(current_user, "admin")
+    # Platform operator only (services/tenancy.py gates /operations/tenants for other tenants).
+    enforce_roles(current_user, "admin", "analyst", "auditor")
     return db.query(Tenant).order_by(Tenant.created_at.desc()).all()
 
 
@@ -52,7 +54,37 @@ def create_tenant_record(
     current_user: User = Depends(get_current_user),
 ):
     enforce_roles(current_user, "admin")
-    return create_tenant(db, payload.name, payload.slug, payload.settings)
+    if db.get(Tenant, payload.slug) or db.query(Tenant).filter((Tenant.slug == payload.slug) |
+                                                               (Tenant.name == payload.name.strip())).first():
+        raise HTTPException(status_code=400, detail="An organisation with this name or id already exists.")
+    tenant = create_tenant(db, payload.name, payload.slug, payload.settings)
+    db.add(AuditLog(actor=current_user.username, action="tenant.create", resource_type="tenant",
+                    resource_id=tenant.id, details={"name": tenant.name}))
+    db.commit()
+    return tenant
+
+
+@router.put("/tenants/{tenant_id}", response_model=TenantResponse)
+def update_tenant(tenant_id: str, payload: TenantUpdate, db: Session = Depends(get_db),
+                  current_user: User = Depends(get_current_user)):
+    enforce_roles(current_user, "admin")
+    tenant = db.get(Tenant, tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="Organisation not found")
+    if tenant.is_default and payload.status == "suspended":
+        raise HTTPException(status_code=400, detail="The platform operator's own organisation cannot be suspended.")
+    changes = {}
+    if payload.name is not None and payload.name.strip() != tenant.name:
+        changes["name"] = [tenant.name, payload.name.strip()]
+        tenant.name = payload.name.strip()
+    if payload.status is not None and payload.status != tenant.status:
+        changes["status"] = [tenant.status, payload.status]
+        tenant.status = payload.status
+    db.add(AuditLog(actor=current_user.username, action="tenant.update", resource_type="tenant", resource_id=tenant.id,
+                    details=changes))
+    db.commit()
+    db.refresh(tenant)
+    return tenant
 
 
 @router.get("/monitoring/rules", response_model=list[MonitoringRuleResponse])

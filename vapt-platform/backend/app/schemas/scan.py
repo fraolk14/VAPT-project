@@ -61,14 +61,34 @@ class ScanCreate(BaseModel):
         return value.strip()
 
 
+def _node_label(value: Optional[str]) -> Optional[str]:
+    value = (value or "").strip()
+    if not value:
+        return None
+    import re
+
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,60}", value):
+        raise ValueError("node_label may contain letters, digits, '.', '_' and '-' (60 characters at most)")
+    return value
+
+
 class NetworkScanRequest(BaseModel):
     target: str
     label: Optional[str] = None
+    # Run on scanner nodes with this label (e.g. a branch-office node); empty = any node.
+    node_label: Optional[str] = None
+    # Stored credentials for authenticated (credentialed) scanning.
+    credential_ids: list[str] = Field(default_factory=list)
 
     @field_validator("target")
     @classmethod
     def validate_target(cls, value: str) -> str:
         return validate_network_target(value)
+
+    @field_validator("node_label")
+    @classmethod
+    def validate_node_label(cls, value: Optional[str]) -> Optional[str]:
+        return _node_label(value)
 
 
 class WebScanRequest(BaseModel):
@@ -76,6 +96,9 @@ class WebScanRequest(BaseModel):
     label: Optional[str] = None
     # auto: fast for internal hosts, balanced for public sites; or polite / balanced / fast.
     pace: str = "auto"
+    node_label: Optional[str] = None
+    # Stored web login profile for authenticated scanning.
+    auth_profile_id: Optional[str] = None
 
     @field_validator("pace")
     @classmethod
@@ -84,6 +107,11 @@ class WebScanRequest(BaseModel):
         if value not in {"auto", "polite", "balanced", "normal", "fast"}:
             raise ValueError("pace must be auto, polite, balanced or fast")
         return value
+
+    @field_validator("node_label")
+    @classmethod
+    def validate_node_label(cls, value: Optional[str]) -> Optional[str]:
+        return _node_label(value)
 
     @field_validator("target")
     @classmethod
@@ -106,6 +134,10 @@ class ScanResponse(BaseModel):
     error_message: Optional[str] = None
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
+    node_label: Optional[str] = None
+    claimed_by: Optional[str] = None
+    attempts: Optional[int] = None
+    priority: Optional[int] = None
 
     class Config:
         from_attributes = True

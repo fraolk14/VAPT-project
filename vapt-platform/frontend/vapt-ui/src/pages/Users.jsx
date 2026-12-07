@@ -36,7 +36,7 @@ function Kpi({ label, value, suffix = "", tone, hint }) {
   );
 }
 
-function UserDetail({ user, roles, groups, me, onAction }) {
+function UserDetail({ user, roles, groups, me, onAction, onSecret }) {
   const [form, setForm] = useState({ full_name: user.full_name || "", email: user.email, role_id: user.role_id || "", group_ids: user.group_ids || [] });
   const [password, setPassword] = useState("");
   const [sessions, setSessions] = useState(null);
@@ -93,6 +93,12 @@ function UserDetail({ user, roles, groups, me, onAction }) {
           {user.locked || user.failed_login_attempts ? <button type="button" className="cc-btn" onClick={() => onAction(() => api.post(`/iam/users/${user.id}/unlock`), `${user.username} unlocked.`)}>Unlock{user.failed_login_attempts ? ` (${user.failed_login_attempts} failed)` : ""}</button> : null}
           {user.mfa_enabled ? <button type="button" className="cc-btn" onClick={() => onAction(() => api.post(`/iam/users/${user.id}/toggle-mfa`), `MFA reset for ${user.username}. They'll set it up again.`)}>Reset MFA</button> : null}
           <button type="button" className="cc-btn" disabled={!user.active_sessions} onClick={() => onAction(() => api.post(`/iam/users/${user.id}/revoke-sessions`), (r) => r.data.message)}>Sign out everywhere</button>
+          {(user.auth_source || "local") === "local" ? (
+            <button type="button" className="cc-btn" title="Replaces the current password with a one-time link the user opens to choose a new one"
+              onClick={() => onAction(() => api.post(`/iam/users/${user.id}/send-setup-link`), (r) => r.data.message).then((r) => {
+                if (r?.data?.setup_link) onSecret({ title: `Password set-up link for ${user.username}`, value: r.data.setup_link, note: `Valid for ${r.data.setup_link_hours || 24} hours and only once. Share it over a secure channel.` });
+              })}>Send password set-up link</button>
+          ) : null}
           {!isMe ? <button type="button" className={`cc-btn ${user.is_active ? "sh-btn-bad" : "sh-btn-ok"}`} onClick={() => onAction(() => api.post(`/iam/users/${user.id}/toggle-active`), (r) => r.data.message)}>{user.is_active ? "Deactivate" : "Activate"}</button> : null}
         </div>
         {!isMe ? (
@@ -137,9 +143,12 @@ export default function Users({ currentUser }) {
   const [open, setOpen] = useState(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
-  const [tempPassword, setTempPassword] = useState(null);
-  const [createForm, setCreateForm] = useState({ email: "", full_name: "", username: "", role_id: "", group_ids: [] });
+  const [secret, setSecret] = useState(null);
+  const [tenants, setTenants] = useState([]);
+  const emptyCreate = { email: "", full_name: "", username: "", role_id: "", group_ids: [], password: "", tenant_id: "" };
+  const [createForm, setCreateForm] = useState(emptyCreate);
   const [groupForm, setGroupForm] = useState({ name: "", description: "" });
+  const isOperator = (currentUser?.tenant_id || "default") === "default";
 
   const load = useCallback(async () => {
     try {
@@ -147,11 +156,12 @@ export default function Users({ currentUser }) {
         api.get("/iam/users"), api.get("/iam/roles"), api.get("/iam/groups"), api.get("/iam/sign-in"), api.get("/iam/audit"),
       ]);
       setUsers(u.data); setRoles(r.data); setGroups(g.data); setSignIn(s.data); setAudit(a.data);
+      if (isOperator) api.get("/operations/tenants").then((t) => setTenants(t.data)).catch(() => setTenants([]));
     } catch (err) {
       if (err?.response?.status === 403) setForbidden(true);
       else setNotice({ ok: false, text: "Couldn't load users. Check that the API is running." });
     }
-  }, []);
+  }, [isOperator]);
 
   useEffect(() => {
     const id = window.setTimeout(load, 0);
@@ -179,10 +189,15 @@ export default function Users({ currentUser }) {
     const res = await onAction(() => api.post("/iam/users", {
       email: createForm.email, full_name: createForm.full_name, username: createForm.username || undefined,
       role_id: createForm.role_id ? Number(createForm.role_id) : undefined, group_ids: createForm.group_ids,
-    }), "User created.");
+      password: createForm.password || undefined, tenant_id: createForm.tenant_id || undefined,
+    }), (r) => (r.data.email_sent ? "User created. A welcome e-mail is on its way."
+      : createForm.password ? "User created. They must change the password at first sign-in." : "User created."));
     if (res) {
-      setTempPassword(res.data.temporary_password ? { user: createForm.email, password: res.data.temporary_password } : null);
-      setCreateForm({ email: "", full_name: "", username: "", role_id: "", group_ids: [] });
+      setSecret(res.data.setup_link ? {
+        title: `Set-up link for ${createForm.email}`, value: res.data.setup_link,
+        note: `E-mail isn't configured, so give the user this link over a secure channel. It works once, for ${res.data.setup_link_hours || 24} hours.`,
+      } : null);
+      setCreateForm(emptyCreate);
     }
   };
 
@@ -223,13 +238,13 @@ export default function Users({ currentUser }) {
       </header>
 
       {notice ? <p className={notice.ok ? "mc-ok op-notice" : "so-error op-notice"} role={notice.ok ? "status" : "alert"}>{notice.text}</p> : null}
-      {tempPassword ? (
+      {secret ? (
         <div className="op-secret op-notice" role="status">
-          <p><strong>Temporary password for {tempPassword.user}.</strong> Share it over a secure channel. It won't be shown again.</p>
-          <code>{tempPassword.password}</code>
+          <p><strong>{secret.title}.</strong> {secret.note} It won't be shown again.</p>
+          <code>{secret.value}</code>
           <div className="op-row">
-            <button type="button" className="cc-btn" onClick={() => navigator.clipboard?.writeText(tempPassword.password).catch(() => {})}>Copy</button>
-            <button type="button" className="cc-btn" onClick={() => setTempPassword(null)}>Done</button>
+            <button type="button" className="cc-btn" onClick={() => navigator.clipboard?.writeText(secret.value).catch(() => {})}>Copy</button>
+            <button type="button" className="cc-btn" onClick={() => setSecret(null)}>Done</button>
           </div>
         </div>
       ) : null}
@@ -270,7 +285,10 @@ export default function Users({ currentUser }) {
                           </span>
                         </button>
                       </td>
-                      <td><span className={`us-role us-role--${u.role}`}>{u.role_name}</span></td>
+                      <td>
+                        <span className={`us-role us-role--${u.role}`}>{u.role_name}</span>
+                        {isOperator && u.tenant_id && u.tenant_id !== "default" ? <span className="so-sub" style={{ display: "block" }}>{(tenants.find((t) => t.id === u.tenant_id) || {}).name || u.tenant_id}</span> : null}
+                      </td>
                       <td>
                         {!u.is_active ? <span className="op-status op-status--bad">Inactive</span>
                           : u.locked ? <span className="op-status op-status--warn">Locked</span>
@@ -281,7 +299,7 @@ export default function Users({ currentUser }) {
                       <td className="cc-mono cc-muted">{fmtTime(u.last_login)}{u.last_login_ip ? <span className="so-sub" style={{ display: "block" }}>{u.last_login_ip}</span> : null}</td>
                     </tr>
                     {expanded ? (
-                      <tr className="mc-detail-row"><td colSpan={5}><UserDetail user={u} roles={roles} groups={groups} me={me} onAction={onAction} /></td></tr>
+                      <tr className="mc-detail-row"><td colSpan={5}><UserDetail user={u} roles={roles} groups={groups} me={me} onAction={onAction} onSecret={setSecret} /></td></tr>
                     ) : null}
                   </Fragment>
                 );
@@ -302,9 +320,18 @@ export default function Users({ currentUser }) {
                 {roles.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
               </select>
             </label>
+            {isOperator && tenants.length > 1 ? (
+              <label><span>Organisation</span>
+                <select className="so-input" value={createForm.tenant_id} onChange={(e) => setCreateForm({ ...createForm, tenant_id: e.target.value })}>
+                  <option value="">This organisation</option>
+                  {tenants.filter((t) => t.id !== "default").map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                </select>
+              </label>
+            ) : null}
+            <label><span>Temporary password</span><input className="so-input" type="password" autoComplete="new-password" placeholder="leave blank to send a set-up link" value={createForm.password} onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })} /></label>
             <button type="submit" className="cc-btn cc-btn--primary">Create user</button>
           </form>
-          <p className="an-note">A temporary password is generated and shown once. Users turn MFA on themselves from their profile.</p>
+          <p className="an-note">Without a password the user gets a one-time link to choose their own (by e-mail, or shown here once if e-mail isn't set up). With a temporary password they must change it at first sign-in. Users turn MFA on from their account page.</p>
         </details>
       </section>
 
@@ -339,6 +366,14 @@ export default function Users({ currentUser }) {
                   <input type="checkbox" checked={signIn.captcha_enabled} onChange={(e) => onAction(() => api.post("/iam/sign-in", { captcha_enabled: e.target.checked }), "Sign-in policy saved.")} />
                   Require a shared access code at sign-in
                 </label>
+                <label className="cc-check">
+                  <input type="checkbox" checked={Boolean(signIn.mfa_required)} onChange={(e) => onAction(() => api.post("/iam/sign-in", { mfa_required: e.target.checked }), e.target.checked ? "MFA is now required: users without it set it up at their next sign-in." : "MFA is optional again.")} />
+                  Require MFA for every password sign-in
+                </label>
+                <label className="cc-check">
+                  <input type="checkbox" checked={Boolean(signIn.sso_required)} onChange={(e) => onAction(() => api.post("/iam/sign-in", { sso_required: e.target.checked }), "Sign-in policy saved.")} />
+                  Require SSO (administrators keep password sign-in as a break-glass)
+                </label>
                 {signIn.captcha_enabled && !signIn.access_code_enforced ? (
                   <p className="an-bad so-sub">Switched on, but not enforced: the server has no private access code. Set CAPTCHA_BYPASS_TOKEN in the API's environment and restart it.</p>
                 ) : !signIn.access_code_configured ? (
@@ -361,7 +396,7 @@ export default function Users({ currentUser }) {
                 ))}
                 {!signIn.providers.length ? <li className="cc-empty">No SSO providers.</li> : null}
               </ul>
-              <p className="an-note">MFA isn't enforced for everyone yet, so the "No MFA" filter above lists who still needs to set it up.</p>
+              <p className="an-note">{signIn.mfa_required ? "MFA is required: anyone without it is walked through setting it up at their next sign-in." : "MFA isn't enforced for everyone yet, so the \"No MFA\" filter above lists who still needs to set it up."}</p>
             </>
           ) : <p className="cc-empty">Loading…</p>}
         </section>

@@ -5,12 +5,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from app.database import Base, SessionLocal, engine, get_db
-from app.models import ai, alert, asset, auth, finding, operations, platform, scan, schedule, tenant, user, vulnerability
+from app.models import ai, alert, asset, auth, connector, credential, easm, finding, operations, platform, scan, scanner, schedule, scope, tenant, user, vulnerability
 from app.routers import agent as agent_router
 from app.routers import ai as ai_router
 from app.routers import alerts as alerts_router
 from app.routers import asset as asset_router
 from app.routers import auth as auth_router
+from app.routers import compliance as compliance_router
+from app.routers import connectors as connectors_router
+from app.routers import credentials as credentials_router
+from app.routers import easm as easm_router
 from app.routers import dashboard as dashboard_router
 from app.routers import finding as finding_router
 from app.routers import hosts as hosts_router
@@ -22,7 +26,9 @@ from app.routers import platform as platform_router
 from app.routers import posture as posture_router
 from app.routers import reports as reports_router
 from app.routers import scan as scan_router
+from app.routers import scanners as scanners_router
 from app.routers import schedule as schedule_router
+from app.routers import scope as scope_router
 from app.routers import shadow_it as shadow_it_router
 from app.routers import software as software_router
 from app.routers import notifications as notifications_router
@@ -30,7 +36,6 @@ from app.routers import threat_intelligence as threat_intelligence_router
 from app.routers import vulnerability as vulnerability_router
 from app.services.bootstrap import ensure_runtime_schema
 from app.services.demo_seed import seed_demo_data
-from app.services.orchestrator import resume_inflight_scans
 from app.services.scheduler import start_scheduler
 from app.services.security import get_current_user, require_admin
 
@@ -75,6 +80,8 @@ ADMIN_ONLY = [Depends(require_admin)]
 PREFIXES_ALL = ("", "/api", "/api/v1")
 
 app.include_router(auth_router.router)
+# DevSecOps ingest authenticates with the hook's own secret (X-Hook-Token), not a user session.
+app.include_router(platform_router.ingest_router)
 for _prefix in PREFIXES_ALL:
     app.include_router(agent_router.router, prefix=_prefix)
     app.include_router(asset_router.router, prefix=_prefix, dependencies=SIGNED_IN)
@@ -94,6 +101,12 @@ for _router in (
     vulnerability_router,
     posture_router,
     schedule_router,
+    scope_router,
+    credentials_router,
+    connectors_router,
+    scanners_router,
+    easm_router,
+    compliance_router,
     alerts_router,
     platform_router,
     operations_router,
@@ -118,12 +131,30 @@ def startup() -> None:
     from app.services.notifications import start_cve_notifier
 
     start_cve_notifier()
+    from app.services.connectors import start_forwarder
+
+    start_forwarder()
+    from app.services.plugins import load_all
+
+    load_all()  # plugins directory: new or changed plugins are registered disabled
     db = SessionLocal()
     try:
         seed_demo_data(db)
     finally:
         db.close()
-    resume_inflight_scans()
+    # Scans run on scanner nodes that claim them from the queue. "embedded" makes this API process
+    # one of them (interrupted scans are resumed from the queue); "off" leaves scanning to the
+    # dedicated `scanner` service.
+    from app.services.scan_queue import start_node
+
+    start_node(os.getenv("SCANNER_MODE", "embedded").strip().lower() or "embedded")
+
+
+@app.on_event("shutdown")
+def shutdown() -> None:
+    from app.services.scan_queue import stop_node
+
+    stop_node()  # hand running scans back to the queue so the next start resumes them at once
 
 
 @app.get("/health")

@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import hmac
+
 import hashlib
 import secrets
 from collections import defaultdict
-from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
 from app.models.asset import Asset
 from app.models.finding import Finding
-from app.models.platform import DevSecOpsEvent, DevSecOpsHook, PluginRegistration, PublicApiKey
+from app.models.platform import DevSecOpsEvent, DevSecOpsHook, PublicApiKey
 from app.models.scan import Scan
 
 
@@ -17,14 +18,15 @@ def _hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
-def create_api_key(db: Session, name: str, role_scope: str) -> tuple[PublicApiKey, str]:
+def create_api_key(db: Session, name: str, role_scope: str, owner_user_id: str | None = None) -> tuple[PublicApiKey, str]:
     secret = f"vapt_{secrets.token_urlsafe(24)}"
     key = PublicApiKey(
         name=name,
-        key_prefix=secret[:12],
+        key_prefix=secret[:12],  # API_KEY_PREFIX_LEN in services/security.py
         key_hash=_hash_secret(secret),
         role_scope=role_scope,
         enabled=True,
+        owner_user_id=owner_user_id,
     )
     db.add(key)
     db.commit()
@@ -60,7 +62,7 @@ def create_devsecops_hook(
 def verify_hook_secret(hook: DevSecOpsHook, provided_secret: str | None) -> bool:
     if not hook.enabled or not provided_secret:
         return False
-    return hook.secret_hash == _hash_secret(provided_secret)
+    return hmac.compare_digest(hook.secret_hash or "", _hash_secret(provided_secret))
 
 
 def record_devsecops_event(
@@ -68,62 +70,10 @@ def record_devsecops_event(
     hook: DevSecOpsHook,
     payload: dict,
 ) -> DevSecOpsEvent:
-    findings_payload = payload.get("findings", [])
-    scan = Scan(
-        scan_name=f"{hook.project_name} Pipeline Gate",
-        scan_type="pipeline",
-        tool=hook.provider,
-        status="completed",
-        target=hook.target_url,
-        profile="ci",
-        progress="100",
-        started_at=datetime.now(timezone.utc),
-        finished_at=datetime.now(timezone.utc),
-        result_summary={"ingested_findings": len(findings_payload), "provider": hook.provider},
-        engine_metadata={"ingestion": "devsecops-hook", "project_name": hook.project_name},
-    )
-    db.add(scan)
-    db.flush()
+    """Ingest a pipeline run (VAP JSON or SARIF) and evaluate its gate; see services/pipeline_gate.py."""
+    from app.services.pipeline_gate import ingest
 
-    ingested_count = 0
-    for item in findings_payload:
-        finding = Finding(
-            scan_id=scan.id,
-            title=item.get("title", "Pipeline security finding"),
-            category=item.get("category", "pipeline"),
-            source=hook.provider,
-            status=item.get("status", "open"),
-            port=int(item.get("port", 0) or 0),
-            protocol=item.get("protocol", "pipeline"),
-            service=item.get("service", "ci"),
-            state="open",
-            cve_id=item.get("cve_id"),
-            cvss_score=item.get("cvss_score"),
-            severity=item.get("severity", "medium"),
-            confidence=float(item.get("confidence", 0.75) or 0.75),
-            evidence=item.get("evidence"),
-            remediation=item.get("remediation"),
-            compliance_map=item.get("compliance_map", ["OWASP ASVS"]),
-            finding_metadata={
-                "pipeline": payload.get("pipeline", {}),
-                "raw": item,
-            },
-        )
-        db.add(finding)
-        ingested_count += 1
-
-    event = DevSecOpsEvent(
-        hook_id=hook.id,
-        event_type=payload.get("event_type", "pipeline_scan"),
-        provider=hook.provider,
-        status="processed",
-        summary=f"Ingested {ingested_count} finding(s) from {hook.project_name}",
-        payload=payload,
-    )
-    db.add(event)
-    db.commit()
-    db.refresh(event)
-    return event
+    return ingest(db, hook, payload)
 
 
 def summarize_attack_surface(db: Session) -> dict:

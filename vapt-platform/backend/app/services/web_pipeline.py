@@ -108,22 +108,12 @@ def pace(name: str | None = None) -> dict[str, Any]:
     return {"name": name if name in PACES else "polite", **PACES.get(name, PACES["polite"])}
 
 
-_public_ip: dict[str, Any] = {"at": 0.0, "ip": ""}
-
-
 def scanner_public_ip() -> str:
-    """The IP the target sees, for 'allow-list this address' advice. Cached; empty if unknown."""
-    import time
+    """The IP the target sees, for 'allow-list this address' advice. Cached; empty if unknown
+    (or if PUBLIC_IP_LOOKUP=off and PUBLIC_IP is not set)."""
+    from app.services.public_ip import public_ip
 
-    import requests
-
-    if time.time() - _public_ip["at"] > 3600:
-        try:
-            _public_ip["ip"] = requests.get("https://api.ipify.org", timeout=5).text.strip()[:45]
-        except Exception:
-            _public_ip["ip"] = ""
-        _public_ip["at"] = time.time()
-    return _public_ip["ip"]
+    return public_ip()
 
 
 def blocked_advice(host: str) -> str:
@@ -224,11 +214,41 @@ _job_procs: dict[str, list[subprocess.Popen]] = {}
 _job_cancelled: set[str] = set()
 
 
+# Authenticated scans: headers (session cookie, bearer token, ...) the tools must send, and URL
+# patterns they must not request (logout). Set per worker thread; see services/web_auth.py.
+_auth_local = threading.local()
+_HEADER_TOOLS = {"nuclei", "katana", "dalfox"}
+
+
+def set_thread_auth(headers: list[str] | None, exclude: list[str] | None = None) -> None:
+    _auth_local.headers = list(headers or [])
+    _auth_local.exclude = list(exclude or [])
+
+
+def thread_auth() -> tuple[list[str], list[str]]:
+    return list(getattr(_auth_local, "headers", []) or []), list(getattr(_auth_local, "exclude", []) or [])
+
+
+def _excluded(url: str, patterns: list[str]) -> bool:
+    for pattern in patterns:
+        try:
+            if re.search(pattern, url):
+                return True
+        except re.error:
+            continue
+    return False
+
+
 def _run(cmd: list[str], timeout: int, cwd: str | None = None) -> tuple[int, str, str]:
     """Run a tool with a hard timeout. Returns (exit code, stdout, stderr); -9 means timed out.
 
     Inside a background job the process is registered so the job can be cancelled (the target
     started blocking the scanner); a cancelled job's tools return -15."""
+    headers, _exclude = thread_auth()
+    if headers and cmd and os.path.basename(cmd[0]) in _HEADER_TOOLS:
+        cmd = list(cmd)
+        for header in headers:
+            cmd += ["-H", header]
     key = getattr(_job, "key", None)
     if key and key in _job_cancelled:
         return -15, "", "cancelled"
@@ -274,11 +294,13 @@ def start_background_checks(key: str, target: str, crawled: list[str], pace_name
     if _executor is None:
         _executor = ThreadPoolExecutor(max_workers=int(os.getenv("WEB_PARALLEL_JOBS", "2")), thread_name_prefix="web-checks")
     _job_cancelled.discard(key)
+    auth_headers, auth_exclude = thread_auth()
 
     def job() -> dict[str, Any]:
         import time
 
         _job.key = key
+        set_thread_auth(auth_headers, auth_exclude)
         try:
             t0 = time.time()
             nuclei, nw = run_nuclei(target, crawled, pace_name=pace_name, parallel=True)
@@ -289,6 +311,7 @@ def start_background_checks(key: str, target: str, crawled: list[str], pace_name
                     "cancelled": key in _job_cancelled}
         finally:
             _job.key = None
+            set_thread_auth(None)
 
     _jobs[key] = _executor.submit(job)
 
@@ -304,6 +327,33 @@ def collect_background_checks(key: str, timeout: float) -> dict[str, Any] | None
     except Exception:
         cancel_background_checks(key)
         return None
+
+
+def _signal_background_checks(key: str, sig) -> int:
+    count = 0
+    for proc in list(_job_procs.get(key, [])):
+        try:
+            if proc.poll() is None:
+                proc.send_signal(sig)
+                count += 1
+        except Exception:
+            pass
+    return count
+
+
+def pause_background_checks(key: str) -> int:
+    """Freeze the running tool processes (nuclei, katana, ...) of a scan. Returns how many."""
+    import signal
+
+    sig = getattr(signal, "SIGSTOP", None)
+    return _signal_background_checks(key, sig) if sig is not None else 0
+
+
+def resume_background_checks(key: str) -> int:
+    import signal
+
+    sig = getattr(signal, "SIGCONT", None)
+    return _signal_background_checks(key, sig) if sig is not None else 0
 
 
 def cancel_background_checks(key: str) -> None:
@@ -345,6 +395,8 @@ def katana_crawl(target: str, pace_name: str | None = None) -> tuple[list[str], 
         "-fs", "fqdn",          # stay on the exact host being assessed
         "-ef", STATIC_EXT,
     ]
+    for pattern in thread_auth()[1]:
+        cmd += ["-cos", pattern]  # e.g. logout: crawling it would end the authenticated session
     code, out, err = _run(cmd, timeout=seconds + 30)
     host = _host_port(target)[0]
     urls: list[str] = []
@@ -355,7 +407,7 @@ def katana_crawl(target: str, pace_name: str | None = None) -> tuple[list[str], 
         except ValueError:
             continue
         endpoint = ((row.get("request") or {}).get("endpoint") or "").strip()
-        if not endpoint or _host_port(endpoint)[0] != host or endpoint in seen:
+        if not endpoint or _host_port(endpoint)[0] != host or endpoint in seen or _excluded(endpoint, thread_auth()[1]):
             continue
         seen.add(endpoint)
         urls.append(endpoint)

@@ -1,0 +1,37 @@
+# Rendered at container start by the nginx image (envsubst on HTTP_MODE, AGENT_HTTP, PUBLIC_HTTPS_PORT).
+server_tokens off;
+
+# Sign-in endpoints: at most 10 attempts a minute per client address (bursts of 10 allowed).
+limit_req_zone $binary_remote_addr zone=vap_login:10m rate=10r/m;
+limit_req_zone $binary_remote_addr zone=vap_auth:10m rate=60r/m;
+limit_req_status 429;
+
+map $scheme $vap_hsts {
+  https   "max-age=31536000";
+  default "";
+}
+
+# HTTPS: the console. Certificate from /etc/nginx/certs (self-signed on first start unless you
+# supply your own tls.crt / tls.key; see docs/https.md).
+server {
+  listen 443 ssl;
+  listen [::]:443 ssl;
+  http2 on;
+  server_name _;
+
+  include /etc/nginx/vap/tls.conf;
+  include /etc/nginx/vap/app.conf;
+}
+
+# HTTP: redirects to HTTPS (HTTP_MODE=redirect, the default) or serves the console as before
+# (HTTP_MODE=serve, only behind another TLS-terminating proxy). Agent check-ins stay on HTTP while
+# AGENT_HTTP=on so agents enrolled before HTTPS keep working; switch it off once they are upgraded.
+server {
+  listen 80;
+  listen [::]:80;
+  server_name _;
+  set $vap_https_port ${PUBLIC_HTTPS_PORT};
+
+  include /etc/nginx/vap/agent-http-${AGENT_HTTP}.conf;
+  include /etc/nginx/vap/http-${HTTP_MODE}.conf;
+}

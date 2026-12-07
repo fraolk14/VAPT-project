@@ -20,8 +20,12 @@ type Config struct {
 	BackendURL      string `json:"backend_url"`
 	DeviceID        string `json:"device_id"`
 	AgentKey        string `json:"agent_key"`
-	EnrollmentToken string `json:"enrollment_token"`
+	EnrollmentToken string `json:"enrollment_token,omitempty"`
 	CheckinInterval int    `json:"checkin_interval_sec"`
+	// SHA-256 fingerprint of the console's TLS certificate, for self-signed / internal-CA servers.
+	TLSPinSHA256 string `json:"tls_pin_sha256,omitempty"`
+	// keyWasPlaintext is set when the stored key predates encryption, so it gets re-saved.
+	keyWasPlaintext bool
 }
 
 type AgentClient struct {
@@ -33,12 +37,30 @@ func NewAgentClient(cfg Config) *AgentClient {
 	if cfg.BackendURL == "" {
 		cfg.BackendURL = "http://localhost:18080"
 	}
-	return &AgentClient{
-		cfg: cfg,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+	if strings.HasPrefix(strings.ToLower(cfg.BackendURL), "http://") {
+		fmt.Println("Warning: the VAP console URL uses plain HTTP; the agent key and inventory travel unencrypted. Use https://.")
 	}
+	return &AgentClient{
+		cfg:        cfg,
+		httpClient: newHTTPClient(cfg.TLSPinSHA256),
+	}
+}
+
+// SetTLSPin sets the server certificate fingerprint to trust (see tlspin.go).
+func (c *AgentClient) SetTLSPin(pin string) {
+	c.cfg.TLSPinSHA256 = normalizePin(pin)
+	c.httpClient = newHTTPClient(c.cfg.TLSPinSHA256)
+}
+
+// ReadTLSPinFromRegistry returns a pin the installer script wrote before enrollment, if any.
+func ReadTLSPinFromRegistry() string {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\VAP\Agent`, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	pin, _, _ := k.GetStringValue("TLSPinSHA256")
+	return normalizePin(pin)
 }
 
 // LoadConfigFromRegistry retrieves BackendURL, DeviceID, and AgentKey from Registry HKLM\SOFTWARE\VAP\Agent or config.json
@@ -54,7 +76,17 @@ func LoadConfigFromRegistry() (Config, error) {
 		deviceID, _, _ := k.GetStringValue("DeviceID")
 		agentKey, _, _ := k.GetStringValue("AgentKey")
 		token, _, _ := k.GetStringValue("EnrollmentToken")
+		pin, _, _ := k.GetStringValue("TLSPinSHA256")
 		k.Close()
+		cfg.TLSPinSHA256 = normalizePin(pin)
+		if agentKey != "" {
+			plain, legacy, err := unprotectSecret(agentKey)
+			if err != nil {
+				return cfg, err
+			}
+			agentKey = plain
+			cfg.keyWasPlaintext = legacy
+		}
 
 		if url != "" {
 			cfg.BackendURL = url
@@ -69,6 +101,9 @@ func LoadConfigFromRegistry() (Config, error) {
 			cfg.EnrollmentToken = token
 		}
 		if cfg.AgentKey != "" {
+			if cfg.keyWasPlaintext {
+				_ = SaveConfigToRegistry(cfg) // migrate: encrypt the key and lock the key down
+			}
 			return cfg, nil
 		}
 	}
@@ -88,13 +123,21 @@ func LoadConfigFromRegistry() (Config, error) {
 					cfg.DeviceID = jsonCfg.DeviceID
 				}
 				if jsonCfg.AgentKey != "" {
-					cfg.AgentKey = jsonCfg.AgentKey
+					plain, legacy, err := unprotectSecret(jsonCfg.AgentKey)
+					if err != nil {
+						return cfg, err
+					}
+					cfg.AgentKey = plain
+					cfg.keyWasPlaintext = legacy
 				}
-				if jsonCfg.EnrollmentToken != "" {
-					cfg.EnrollmentToken = jsonCfg.EnrollmentToken
+				if jsonCfg.TLSPinSHA256 != "" {
+					cfg.TLSPinSHA256 = normalizePin(jsonCfg.TLSPinSHA256)
 				}
 			}
 		}
+	}
+	if cfg.keyWasPlaintext && cfg.AgentKey != "" {
+		_ = SaveConfigToRegistry(cfg)
 	}
 
 	return cfg, nil
@@ -102,24 +145,39 @@ func LoadConfigFromRegistry() (Config, error) {
 
 // SaveConfigToRegistry persists DeviceID, AgentKey, and BackendURL to Registry or config.json
 func SaveConfigToRegistry(cfg Config) error {
+	protectedKey, err := protectSecret(cfg.AgentKey)
+	if err != nil {
+		return err
+	}
 	var regErr error
 	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, `SOFTWARE\VAP\Agent`, registry.ALL_ACCESS)
 	if err == nil {
 		_ = k.SetStringValue("BackendURL", cfg.BackendURL)
 		_ = k.SetStringValue("DeviceID", cfg.DeviceID)
-		_ = k.SetStringValue("AgentKey", cfg.AgentKey)
-		_ = k.SetStringValue("EnrollmentToken", cfg.EnrollmentToken)
+		_ = k.SetStringValue("AgentKey", protectedKey)
+		_ = k.SetStringValue("TLSPinSHA256", cfg.TLSPinSHA256)
+		_ = k.DeleteValue("EnrollmentToken") // single-use and already spent: no reason to keep it
 		k.Close()
+		if aclErr := restrictRegistryKey(); aclErr != nil {
+			fmt.Printf("Warning: could not restrict access to the agent registry key: %v\n", aclErr)
+		}
 	} else {
 		regErr = err
 	}
 
-	// Save to config.json as fallback
+	// config.json fallback, with the same encrypted key and an admin/SYSTEM-only ACL.
 	exePath, err := os.Executable()
 	if err == nil {
 		jsonPath := filepath.Join(filepath.Dir(exePath), "config.json")
-		data, _ := json.MarshalIndent(cfg, "", "  ")
-		_ = os.WriteFile(jsonPath, data, 0600)
+		stored := cfg
+		stored.AgentKey = protectedKey
+		stored.EnrollmentToken = ""
+		data, _ := json.MarshalIndent(stored, "", "  ")
+		if writeErr := os.WriteFile(jsonPath, data, 0600); writeErr == nil {
+			if aclErr := restrictFile(jsonPath); aclErr != nil {
+				fmt.Printf("Warning: could not restrict access to %s: %v\n", jsonPath, aclErr)
+			}
+		}
 	}
 
 	return regErr
@@ -153,9 +211,9 @@ func (c *AgentClient) Enroll(token string, backendURL string) error {
 	}
 
 	var enrollResult struct {
-		DeviceID   string `json:"device_id"`
-		AgentKey   string `json:"agent_key"`
-		IntervalSec int   `json:"checkin_interval_sec"`
+		DeviceID    string `json:"device_id"`
+		AgentKey    string `json:"agent_key"`
+		IntervalSec int    `json:"checkin_interval_sec"`
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(&enrollResult); err != nil {
@@ -164,7 +222,7 @@ func (c *AgentClient) Enroll(token string, backendURL string) error {
 
 	c.cfg.DeviceID = enrollResult.DeviceID
 	c.cfg.AgentKey = enrollResult.AgentKey
-	c.cfg.EnrollmentToken = token
+	c.cfg.EnrollmentToken = ""
 	if enrollResult.IntervalSec > 0 {
 		c.cfg.CheckinInterval = enrollResult.IntervalSec
 	}
@@ -199,12 +257,12 @@ func (c *AgentClient) PerformCheckin() error {
 	}
 
 	checkinData := map[string]interface{}{
-		"agent_id":          c.cfg.DeviceID,
-		"collected_at":      time.Now().UTC().Format(time.RFC3339),
-		"asset":             assetPayload,
+		"agent_id":           c.cfg.DeviceID,
+		"collected_at":       time.Now().UTC().Format(time.RFC3339),
+		"asset":              assetPayload,
 		"software_inventory": softwareList,
-		"misconfigurations": misconfigs,
-		"shadow_it_flags":   shadowITFlags,
+		"misconfigurations":  misconfigs,
+		"shadow_it_flags":    shadowITFlags,
 	}
 
 	bodyBytes, err := json.Marshal(checkinData)
