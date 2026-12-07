@@ -12,12 +12,19 @@ services:
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:4b-instruct-2507-q4_K_M}
       OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-290}
+      ENV: ${ENV:-production}
+      TLS_CERT_FILE: /tls/tls.crt
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - greenbone_gvmd_socket:/run/gvmd:ro
+      # Report branding and uploads survive image rebuilds and container re-creation.
+      - vap_data:/app/app/data
+      # The console's TLS certificate (read-only), so installers and agents can pin it.
+      - vap_tls:/tls:ro
+    # Only reachable from this host: users and agents go through nginx (HTTPS).
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     depends_on:
       - db
       - redis
@@ -28,10 +35,20 @@ services:
       context: ./frontend/vapt-ui
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL-}
+    environment:
+      # Names and addresses users type to reach the console; the self-signed certificate covers them.
+      TLS_HOSTNAMES: ${TLS_HOSTNAMES:-localhost}
+      PUBLIC_HTTPS_PORT: ${FRONTEND_TLS_PORT:-18443}
+      HTTP_MODE: ${FRONTEND_HTTP_MODE:-redirect}
+      AGENT_HTTP: ${AGENT_HTTP:-on}
+    volumes:
+      - vap_tls:/etc/nginx/certs
     ports:
       - "${FRONTEND_PORT:-18080}:80"
+      - "${FRONTEND_TLS_PORT:-18443}:443"
     depends_on:
       - api
+    restart: unless-stopped
 
   db:
     image: postgres:15
@@ -43,12 +60,30 @@ services:
       - pgdata:/var/lib/postgresql/data
 
 
+  # Nightly pg_dump with rotation (see docs/operations.md). Dumps land in BACKUP_DIR on the host.
+  backup:
+    image: postgres:15
+    entrypoint: ["sh", "/ops/backup-loop.sh"]
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-vapt}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:-vaptdb}
+      BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-1}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - ${BACKUP_DIR:-./backups}:/backups
+      - ./ops:/ops:ro
+    depends_on:
+      - db
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
 
 
   mailpit:
-    image: axllent/mailpit:latest
+    image: axllent/mailpit:latest@sha256:c5a6d0ba4d08187f70f305471da5fd9ad424fdfc2f25a2308226a786335dfa9f
 
 
 
@@ -59,7 +94,7 @@ services:
       xpack.security.enabled: "false"
       ES_JAVA_OPTS: "-Xms512m -Xmx512m"
     ports:
-      - "9200:9200"
+      - "127.0.0.1:9200:9200"
     volumes:
       - esdata:/usr/share/elasticsearch/data
     profiles: ["extended"]
@@ -69,13 +104,14 @@ services:
     environment:
       ELASTICSEARCH_HOSTS: http://elasticsearch:9200
     ports:
-      - "5601:5601"
+      - "127.0.0.1:5601:5601"
     depends_on:
       - elasticsearch
     profiles: ["extended"]
 
   zap:
-    image: ghcr.io/zaproxy/zaproxy:stable
+    # Pinned to the build production runs; bump deliberately (and re-test) rather than drifting.
+    image: ghcr.io/zaproxy/zaproxy:stable@sha256:781a2bdaea47324e7bab583e2263f21d257b0aee61ed51521a5be45f5f5081ef
     command:
       [
         "zap.sh",
@@ -110,7 +146,7 @@ services:
 
 
   mobsf:
-    image: opensecurity/mobile-security-framework-mobsf:latest
+    image: opensecurity/mobile-security-framework-mobsf:latest@sha256:dd1e194f5d7aec5c27c6feba8085bcfa5c56ae59f0e13b728d3a76ca354dd0ee
     environment:
       # Pin MobSF's REST API key so the platform (MOBSF_API_KEY in .env) can authenticate.
       MOBSF_API_KEY: ${MOBSF_API_KEY:?Set MOBSF_API_KEY in .env}
@@ -145,6 +181,8 @@ services:
     restart: unless-stopped
 
 volumes:
+  vap_data:
+  vap_tls:
   ollama_models:
   greenbone_gvmd_socket:
     name: greenbone-community-edition_gvmd_socket_vol

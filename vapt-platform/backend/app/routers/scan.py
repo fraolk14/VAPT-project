@@ -158,7 +158,7 @@ def create_web_scan(
     return scan
 
 
-MAX_MOBILE_UPLOAD_BYTES = 200 * 1024 * 1024  # keep in step with client_max_body_size in frontend/vapt-ui/nginx.conf
+MAX_MOBILE_UPLOAD_BYTES = 200 * 1024 * 1024  # keep in step with client_max_body_size in frontend/vapt-ui/nginx/vap/app.conf
 
 
 @router.post("/mobile", response_model=ScanResponse, dependencies=[Depends(require_analyst)])

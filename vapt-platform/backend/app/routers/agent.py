@@ -1,6 +1,8 @@
 import os
+import hashlib
 import re
 import secrets
+import ssl
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -504,27 +506,93 @@ def delete_agent_device(device_id: str, db: Session = Depends(get_db), _admin: U
     return {"status": "success", "message": f"Device '{device.hostname}' was deleted and may re-enroll."}
 
 
+def _agent_binary_path() -> str | None:
+    for path in (
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "bin", "vap-agent.exe")),
+        "/app/bin/vap-agent.exe",
+    ):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+_HASH_CACHE: dict[tuple[str, float, int], str] = {}
+
+
+def agent_binary_sha256() -> str | None:
+    path = _agent_binary_path()
+    if not path:
+        return None
+    stat = os.stat(path)
+    key = (path, stat.st_mtime, stat.st_size)
+    if key not in _HASH_CACHE:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        _HASH_CACHE.clear()
+        _HASH_CACHE[key] = digest.hexdigest().upper()
+    return _HASH_CACHE[key]
+
+
+def console_certificate_sha256() -> str | None:
+    """SHA-256 of the console's TLS certificate (shared read-only from the frontend container), used
+    to pin self-signed / internal-CA certificates in the installer and the agent."""
+    path = os.getenv("TLS_CERT_FILE", "/tls/tls.crt")
+    try:
+        with open(path, "r", encoding="ascii") as handle:
+            pem = handle.read()
+        der = ssl.PEM_cert_to_DER_cert(pem[pem.index("-----BEGIN CERTIFICATE-----"):])
+    except (OSError, ValueError):
+        return None
+    return hashlib.sha256(der).hexdigest().upper()
+
+
 @router.get("/download")
 def download_agent_binary():
     """Download the compiled Go Windows Endpoint Agent static executable."""
-    search_paths = [
-        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "bin", "vap-agent.exe")),
-        "/app/bin/vap-agent.exe",
-    ]
-    binary_path = None
-    for path in search_paths:
-        if os.path.exists(path):
-            binary_path = path
-            break
-
+    binary_path = _agent_binary_path()
     if not binary_path:
         raise HTTPException(status_code=404, detail="Agent binary not yet compiled. Run build script.")
     headers = {"Content-Disposition": 'attachment; filename="vap-agent.exe"'}
+    sha = agent_binary_sha256()
+    if sha:
+        headers["X-Content-SHA256"] = sha
     return FileResponse(binary_path, filename="vap-agent.exe", media_type="application/octet-stream", headers=headers)
 
 
 _TOKEN_RE = re.compile(r"^vap_tok_[0-9a-f]{32}$")
 _URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-]+(:\d{1,5})?$")
+
+_PIN_HELPER = r"""
+# Trust the console's own certificate (pinned by fingerprint) even if it is self-signed or issued
+# by an internal CA these endpoints do not know yet. Any other certificate is still rejected.
+if (-not ([System.Management.Automation.PSTypeName]'VapCertPin').Type) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+public static class VapCertPin {
+    public static string Pin;
+    public static bool Check(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errors) {
+        if (errors == SslPolicyErrors.None) { return true; }
+        if (cert == null || String.IsNullOrEmpty(Pin)) { return false; }
+        using (SHA256 sha = SHA256.Create()) {
+            string hash = BitConverter.ToString(sha.ComputeHash(cert.GetRawCertData())).Replace("-", "");
+            return String.Equals(hash, Pin, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+    public static void Install(string pin) {
+        Pin = pin;
+        ServicePointManager.ServerCertificateValidationCallback = new RemoteCertificateValidationCallback(Check);
+    }
+}
+"@
+}
+[VapCertPin]::Install($ServerCertSha256)
+"""
 
 
 @router.get("/installer-script")
@@ -537,26 +605,72 @@ def download_installer_script(
     Both values are strictly validated before being written into the script so a crafted link
     cannot inject PowerShell. The server address comes from the console (the address the admin
     is using) or FRONTEND_BASE_URL; it must be reachable from the endpoints being enrolled.
+
+    The script refuses to install a binary whose SHA-256 differs from the one the server reports
+    here (so a tampered download, e.g. over plain HTTP, is never run as SYSTEM), pins the console's
+    TLS certificate, and restricts the install folder to SYSTEM and Administrators.
     """
     safe_token = token if _TOKEN_RE.match(token or "") else "PASTE_ENROLLMENT_TOKEN_HERE"
     candidate = (backend_url or os.getenv("FRONTEND_BASE_URL", "")).strip().rstrip("/")
-    safe_url = candidate if _URL_RE.match(candidate) else "http://YOUR_SERVER_ADDRESS:18080"
+    safe_url = candidate if _URL_RE.match(candidate) else "https://YOUR_SERVER_ADDRESS"
+    binary_sha = agent_binary_sha256() or ""
+    cert_sha = console_certificate_sha256() if safe_url.startswith("https://") else None
+    pin_block = _PIN_HELPER if cert_sha else ""
+    http_warning = (
+        'Write-Warning "The console address uses plain HTTP. The agent binary is still verified by its SHA-256, '
+        'but the agent key will travel unencrypted. Use the https:// console address."\n'
+        if safe_url.startswith("http://") else ""
+    )
     ps_content = f"""# VAP Windows Endpoint Agent - GPO / Intune Deployment Script
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $BackendUrl = "{safe_url}"
 $EnrollmentToken = "{safe_token}"
+$ExpectedSha256 = "{binary_sha}"
+$ServerCertSha256 = "{cert_sha or ''}"
 $InstallDir = "$env:ProgramFiles\\VAP\\Agent"
 $ExePath = "$InstallDir\\vap-agent.exe"
-
+{http_warning}{pin_block}
 Write-Host "Creating installation directory at $InstallDir..."
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+# Only SYSTEM (S-1-5-18) and Administrators (S-1-5-32-544) may read or change the agent and its key.
+& icacls.exe "$InstallDir" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 
 Write-Host "Downloading VAP Agent binary..."
-Invoke-WebRequest -Uri "$BackendUrl/api/agent/download" -OutFile $ExePath
+$TempExe = "$InstallDir\\vap-agent.download"
+Invoke-WebRequest -UseBasicParsing -Uri "$BackendUrl/api/agent/download" -OutFile $TempExe
+
+if (-not $ExpectedSha256) {{
+    Remove-Item -Force $TempExe
+    throw "The server did not publish the agent's SHA-256; refusing to install an unverified binary."
+}}
+$ActualSha256 = (Get-FileHash -Algorithm SHA256 -Path $TempExe).Hash
+if ($ActualSha256 -ne $ExpectedSha256) {{
+    Remove-Item -Force $TempExe
+    throw "Agent binary integrity check failed (expected $ExpectedSha256, got $ActualSha256). Not installed."
+}}
+$Signature = Get-AuthenticodeSignature -FilePath $TempExe
+if ($Signature.Status -eq "Valid") {{
+    Write-Host "Agent binary is signed by: $($Signature.SignerCertificate.Subject)"
+}} else {{
+    Write-Warning "Agent binary is not Authenticode-signed (status: $($Signature.Status)); integrity was verified by SHA-256."
+}}
+if (Test-Path $ExePath) {{
+    try {{ & "$ExePath" stop | Out-Null }} catch {{ }}
+    Remove-Item -Force $ExePath
+}}
+Move-Item -Force $TempExe $ExePath
+
+if ($ServerCertSha256) {{
+    $RegPath = "HKLM:\\SOFTWARE\\VAP\\Agent"
+    New-Item -Path $RegPath -Force | Out-Null
+    Set-ItemProperty -Path $RegPath -Name "TLSPinSHA256" -Value $ServerCertSha256
+}}
 
 Write-Host "Enrolling endpoint with VAP platform..."
 & "$ExePath" enroll --url "$BackendUrl" --token "$EnrollmentToken"
+if ($LASTEXITCODE -ne 0) {{ throw "Enrollment failed (exit code $LASTEXITCODE)." }}
 
 Write-Host "Installing VAP Windows Service..."
 & "$ExePath" install

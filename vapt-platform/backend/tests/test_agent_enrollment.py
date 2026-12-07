@@ -39,5 +39,39 @@ class EnrollmentTokenTests(unittest.TestCase):
         self.assertEqual(self.client.post("/agent/enroll", json={"token": stored, "hostname": "pc"}).status_code, 400)
 
 
+
+class InstallerScriptTests(unittest.TestCase):
+    def setUp(self):
+        self.client, _ = make_client(agent_router.router, extra_tables=["agent_devices", "agent_enrollment_tokens", "assets"])
+
+    def test_script_verifies_binary_hash_and_pins_certificate(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = os.path.join(tmp, "vap-agent.exe")
+            with open(binary, "wb") as handle:
+                handle.write(b"MZ fake agent")
+            with mock.patch.object(agent_router, "_agent_binary_path", return_value=binary),                     mock.patch.object(agent_router, "console_certificate_sha256", return_value="AB" * 32):
+                agent_router._HASH_CACHE.clear()
+                body = self.client.get("/agent/installer-script", params={
+                    "token": "vap_tok_" + "a" * 32, "backend_url": "https://vap.example.test:18443"}).text
+                plain = self.client.get("/agent/installer-script", params={
+                    "backend_url": "http://vap.example.test:18080"}).text
+                injected = self.client.get("/agent/installer-script", params={
+                    "token": 'x"; Remove-Item C:\ -Recurse; "', "backend_url": 'https://a"; calc; "'}).text
+        import hashlib
+        self.assertIn(hashlib.sha256(b"MZ fake agent").hexdigest().upper(), body)
+        self.assertIn("Get-FileHash", body)
+        self.assertIn('$ServerCertSha256 = "' + "AB" * 32 + '"', body)
+        self.assertIn("[VapCertPin]::Install", body)
+        self.assertIn("icacls.exe", body)
+        self.assertNotIn("[VapCertPin]::Install", plain)  # nothing to pin over HTTP
+        self.assertIn("plain HTTP", plain)
+        self.assertNotIn("Remove-Item C:", injected)
+        self.assertNotIn("calc", injected)
+
+
 if __name__ == "__main__":
     unittest.main()

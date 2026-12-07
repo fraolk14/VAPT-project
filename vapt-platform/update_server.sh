@@ -25,7 +25,7 @@ docker volume create greenbone-community-edition_gvmd_socket_vol >/dev/null 2>&1
 
 # 3. Build and recreate API and Frontend containers
 echo "[2/4] Rebuilding and updating API & Frontend containers..."
-$DOCKER_COMPOSE_CMD up -d --build --force-recreate api frontend
+$DOCKER_COMPOSE_CMD up -d --build --force-recreate api frontend backup
 
 
 # 4. Ensure extended profile scanning engines (ZAP, MobSF, etc.) are running
@@ -48,5 +48,5 @@ SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || echo "localhost")
 
 echo "====================================================="
 echo "   ? VAPT Platform successfully updated!"
-echo "   ?? Web Console: http://${SERVER_IP}:18080"
+echo "   Web Console: https://${SERVER_IP}:${FRONTEND_TLS_PORT:-18443}"
 echo "====================================================="

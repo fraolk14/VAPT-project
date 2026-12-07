@@ -76,13 +76,18 @@ func main() {
 			enrollFlags := flag.NewFlagSet("enroll", flag.ExitOnError)
 			url := enrollFlags.String("url", "http://localhost:18080", "VAP Backend URL")
 			token := enrollFlags.String("token", "", "Single-use Enrollment Token")
+			certPin := enrollFlags.String("cert-sha256", "", "SHA-256 fingerprint of the console's TLS certificate (self-signed / internal CA)")
 			_ = enrollFlags.Parse(os.Args[2:])
 
 			if *token == "" {
 				log.Fatal("Error: --token flag is required for enrollment.")
 			}
 
-			cfg := client.Config{BackendURL: *url}
+			pin := *certPin
+			if pin == "" {
+				pin = client.ReadTLSPinFromRegistry() // written by the GPO/Intune install script
+			}
+			cfg := client.Config{BackendURL: *url, TLSPinSHA256: pin}
 			cli := client.NewAgentClient(cfg)
 			if err := cli.Enroll(*token, *url); err != nil {
 				log.Fatalf("Enrollment failed: %v", err)
