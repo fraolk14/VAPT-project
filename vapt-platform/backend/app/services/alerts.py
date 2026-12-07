@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.models.alert import AlertEvent, AlertRule
 from app.models.finding import Finding
-from app.services.mail import send_email
+from app.services.mail import build_alert_email, send_doc
 
 SEVERITY_WEIGHT = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1}
 
@@ -27,18 +27,6 @@ def should_fire(rule: AlertRule, finding: Finding) -> bool:
     return tool_match and SEVERITY_WEIGHT.get(severity, 0) >= SEVERITY_WEIGHT.get(min_severity, 0)
 
 
-def _alert_body(event: AlertEvent) -> str:
-    payload = event.payload or {}
-    return (
-        f"{payload.get('message') or 'VAP security alert'}\n\n"
-        f"Finding: {payload.get('finding_title') or 'n/a'}\n"
-        f"Severity: {payload.get('severity') or 'n/a'}\n"
-        f"Source: {payload.get('source') or 'n/a'}\n"
-        f"Assigned to: {payload.get('assigned_to') or 'Unassigned'}\n"
-        f"Finding ID: {event.finding_id or 'n/a'}\n"
-    )
-
-
 def _validate_webhook_destination(destination: str) -> str:
     parsed = urlparse(destination)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -51,11 +39,8 @@ def deliver_alert_event(db: Session, event: AlertEvent) -> AlertEvent:
     try:
         channel = (event.channel or "").lower()
         if channel == "email":
-            send_email(
-                to_address=event.destination,
-                subject=f"VAP alert: {(event.payload or {}).get('finding_title') or event.rule_name}",
-                body=_alert_body(event),
-            )
+            subject, doc = build_alert_email(payload=event.payload or {}, rule_name=event.rule_name, finding_id=event.finding_id)
+            send_doc(to_address=event.destination, subject=subject, doc=doc)
             event.status = "sent"
             event.response_message = "Email accepted by configured SMTP gateway."
         elif channel == "webhook":
@@ -109,6 +94,11 @@ def send_test_alert(db: Session, rule: AlertRule, actor: str) -> AlertEvent:
     return deliver_alert_event(db, event)
 
 
+def _finding_target_hint(finding: Finding) -> str | None:
+    metadata = finding.finding_metadata or {}
+    return metadata.get("url") or metadata.get("host") or metadata.get("hostname") or metadata.get("ip_address")
+
+
 def queue_alert_events(db: Session, finding: Finding, rules: Iterable[AlertRule]) -> list[AlertEvent]:
     events: list[AlertEvent] = []
     for rule in rules:
@@ -130,6 +120,11 @@ def queue_alert_events(db: Session, finding: Finding, rules: Iterable[AlertRule]
                 "severity": finding.severity,
                 "source": finding.source,
                 "assigned_to": finding.assigned_to,
+                # Extra context for readable e-mails (additive; webhook consumers can ignore it).
+                "cve_id": finding.cve_id,
+                "target": _finding_target_hint(finding),
+                "description": (finding.finding_metadata or {}).get("description") or finding.evidence,
+                "remediation": finding.remediation,
             },
             response_message=f"Queued for {rule.channel} delivery",
         )

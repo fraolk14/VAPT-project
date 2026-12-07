@@ -401,6 +401,10 @@ def update_finding(
             cve_id=finding.cve_id,
             cvss_score=finding.cvss_score,
             remediation=finding.remediation,
+            description=(finding.finding_metadata or {}).get("description"),
+            affected_urls=(finding.finding_metadata or {}).get("affected_urls")
+            or (finding.finding_metadata or {}).get("url"),
+            references=(finding.finding_metadata or {}).get("reference"),
             sla_due_at=finding.sla_due_at,
             detected_at=finding.detected_at,
         )
