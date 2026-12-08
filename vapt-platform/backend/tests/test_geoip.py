@@ -181,6 +181,9 @@ class DownloadTests(GeoTestCase):
 
     def test_bad_download_keeps_the_current_file(self):
         self.target.write_bytes(b"current")
+        stale = Path(self.dir.name) / "dbip-city-lite.mmdb.999.part"
+        stale.write_bytes(b"old crash leftovers")
+        os.utime(stale, (0, 0))  # cleaned up once it is a day old
         truncated = gzip.compress(b"MMDB" * 1000)[:40]
         session = FakeSession({"2026-12": FakeResponse(200, truncated)})
         with mock.patch.object(geoip, "_months", return_value=["2026-12"]), mock.patch.object(geoip, "_validate"):
