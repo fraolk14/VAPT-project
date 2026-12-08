@@ -249,6 +249,15 @@ CVEs first: those on CISA's Known Exploited Vulnerabilities list, then the highe
 - External feeds are cached in memory, and pages are served from the cache. Once data is cached, an
   expired entry is still served while a background thread refreshes it. Only the first view after a
   restart waits for the internet.
+- IP addresses on the threat map, and in target lookups, are located offline from the free DB-IP Lite
+  city and ASN databases (CC BY 4.0; the map's feed list carries the required credit). The API downloads
+  them in the background into the data volume (`app/data/geoip`, about 65 MB, 140 MB on disk) and
+  downloads them again when they are older than 35 days (`GEOIP_MAX_AGE_DAYS`). It needs 1 GB free
+  to start a download and outbound HTTPS to `download.db-ip.com`.
+  - Air-gapped: set `GEOIP_DOWNLOAD=off`, copy the `.mmdb` files in yourself and set `GEOIP_CITY_DB`
+    and `GEOIP_ASN_DB`. MaxMind GeoLite2-City and GeoLite2-ASN files work too.
+  - Until a database is available, the map asks ip-api.com instead. After a failure it waits
+    10 minutes before asking again. `THREATMAP_ONLINE_GEO=off` never asks it.
 
 ## Web scan pace and Nuclei
 
