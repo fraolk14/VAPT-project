@@ -259,7 +259,13 @@ def download(kind: str, *, session=requests) -> Path:
     if free < MIN_FREE_BYTES:
         raise RuntimeError(f"only {free // 2**20} MB free in {target.parent}; 1 GB is needed to download the IP database")
     base = os.getenv("GEOIP_DOWNLOAD_URL", DEFAULT_URL).strip().rstrip("/")
-    part = target.with_name(target.name + ".part")
+    for stale in target.parent.glob(f"{target.name}.*.part"):  # left behind by a crash or restart
+        try:
+            if time.time() - stale.stat().st_mtime > 86400:
+                stale.unlink()
+        except OSError:
+            pass
+    part = target.with_name(f"{target.name}.{os.getpid()}.part")  # one per process if several API workers run
     missing = []
     for month in _months():
         url = f"{base}/{FILES[kind]}-{month}.mmdb.gz"
