@@ -18,6 +18,7 @@ from app.models.asset import Asset
 from app.models.finding import Finding
 from app.models.operations import MonitoringEvent, SecurityIncident
 from app.models.scan import Scan
+from app.services import geoip
 
 from functools import lru_cache
 
@@ -1291,7 +1292,10 @@ def get_target_threat_intel(db: Session, target: str) -> dict:
             except Exception:
                 rip = clean_target
         
-        if rip and re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', rip):
+        local = geoip.lookup(rip) if rip else None
+        if local:
+            country, country_code, city, asn = local["country"], local["cc"], local["city"], local["asn"] or asn
+        elif rip and re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', rip):
             try:
                 geo_res = requests.get(f"http://ip-api.com/json/{rip}", timeout=1.0)
                 if geo_res.status_code == 200:
@@ -1332,6 +1336,9 @@ def get_target_threat_intel(db: Session, target: str) -> dict:
 
     # Task workers for concurrent API retrieval
     def run_geo():
+        local = geoip.lookup(resolved_ip) if resolved_ip else None
+        if local:
+            return {"country": local["country"], "countryCode": local["cc"], "city": local["city"], "asn": local["asn"] or asn}
         if resolved_ip and re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', resolved_ip):
             try:
                 geo_res = requests.get(f"http://ip-api.com/json/{resolved_ip}", timeout=1.5)
