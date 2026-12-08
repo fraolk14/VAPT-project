@@ -281,34 +281,65 @@ def download(kind: str, *, session=requests) -> Path:
     raise RuntimeError(f"no DB-IP Lite {kind} file published for {', '.join(missing)}")
 
 
+INTERRUPTIONS = (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError)
+MAX_STALLED_RETRIES = 5  # give up after this many interruptions in a row that brought no new data
+
+
 def _fetch_gz(url: str, dest: Path, session) -> None:
-    """Stream a .gz download into dest, decompressing on the fly, with size limits."""
-    with session.get(url, headers=USER_AGENT, stream=True, timeout=(10, 60)) as response:
-        if response.status_code == 404:
-            raise FileNotFoundError(url)
-        response.raise_for_status()
-        inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        received = written = 0
-        try:
-            with open(dest, "wb") as out:
-                for chunk in response.iter_content(1 << 20):
-                    received += len(chunk)
-                    if received > MAX_DOWNLOAD_BYTES:
-                        raise ValueError("the download is larger than expected")
-                    pending = chunk
-                    while pending:
-                        data = inflate.decompress(pending, 1 << 22)
-                        written += len(data)
-                        if written > MAX_FILE_BYTES:
-                            raise ValueError("the database is larger than expected")
-                        out.write(data)
-                        pending = inflate.unconsumed_tail
-                out.write(inflate.flush())
-            if not inflate.eof:
-                raise ValueError("the download was cut short")
-        except BaseException:
-            dest.unlink(missing_ok=True)
-            raise
+    """Stream a .gz download into dest, decompressing on the fly, with size limits.
+
+    Slow links often drop a long download part-way. The download then continues where it stopped
+    (an HTTP Range request) instead of starting again; a server that ignores Range starts it over.
+    """
+    st = {"received": 0, "written": 0, "inflate": zlib.decompressobj(16 + zlib.MAX_WBITS)}
+
+    def restart(out) -> None:
+        out.seek(0)
+        out.truncate()
+        st.update(received=0, written=0, inflate=zlib.decompressobj(16 + zlib.MAX_WBITS))
+
+    def feed(out, chunk: bytes) -> None:
+        st["received"] += len(chunk)
+        if st["received"] > MAX_DOWNLOAD_BYTES:
+            raise ValueError("the download is larger than expected")
+        pending = chunk
+        while pending:
+            data = st["inflate"].decompress(pending, 1 << 22)
+            st["written"] += len(data)
+            if st["written"] > MAX_FILE_BYTES:
+                raise ValueError("the database is larger than expected")
+            out.write(data)
+            pending = st["inflate"].unconsumed_tail
+
+    stalled = 0
+    try:
+        with open(dest, "wb") as out:
+            while not st["inflate"].eof:
+                before = st["received"]
+                headers = dict(USER_AGENT)
+                if before:
+                    headers["Range"] = f"bytes={before}-"
+                try:
+                    with session.get(url, headers=headers, stream=True, timeout=(10, 60)) as response:
+                        if response.status_code == 404:
+                            raise FileNotFoundError(url)
+                        response.raise_for_status()
+                        if before and response.status_code != 206:
+                            restart(out)  # the server ignored Range: take the whole file from this response
+                        for chunk in response.iter_content(1 << 20):
+                            feed(out, chunk)
+                    if not st["inflate"].eof:
+                        raise ValueError("the download was cut short")
+                except INTERRUPTIONS as exc:
+                    stalled = 0 if st["received"] > before else stalled + 1
+                    if stalled >= MAX_STALLED_RETRIES:
+                        raise
+                    log.info("GeoIP: download interrupted after %d bytes (%s); resuming", st["received"], type(exc).__name__)
+                    time.sleep(min(30, 2 * (stalled + 1)))
+            out.write(st["inflate"].flush())
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
 
 
 def _validate(path: Path, kind: str) -> None:

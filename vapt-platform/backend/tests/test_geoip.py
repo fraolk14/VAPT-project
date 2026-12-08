@@ -36,8 +36,8 @@ class FakeReader:
 
 
 class FakeResponse:
-    def __init__(self, status, body=b""):
-        self.status_code, self.body = status, body
+    def __init__(self, status, body=b"", drop_after=None):
+        self.status_code, self.body, self.drop_after = status, body, drop_after
 
     def __enter__(self):
         return self
@@ -50,17 +50,24 @@ class FakeResponse:
             raise requests.HTTPError(str(self.status_code))
 
     def iter_content(self, size):
-        for i in range(0, len(self.body), 7):  # small chunks exercise the streaming path
-            yield self.body[i:i + 7]
+        end = len(self.body) if self.drop_after is None else self.drop_after
+        for i in range(0, end, 7):  # small chunks exercise the streaming path
+            yield self.body[i:min(i + 7, end)]
+        if self.drop_after is not None:  # what requests raises when the server closes the connection early
+            raise requests.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead")
 
 
 class FakeSession:
-    def __init__(self, answers):
-        self.answers, self.urls = answers, []
+    """Answers by month; a list of answers is served one per request (a retry gets the next one)."""
 
-    def get(self, url, **kwargs):
+    def __init__(self, answers):
+        self.answers, self.urls, self.ranges = answers, [], []
+
+    def get(self, url, headers=None, **kwargs):
         self.urls.append(url)
-        return self.answers[url.rsplit("-", 2)[-2] + "-" + url.rsplit("-", 2)[-1].split(".")[0]]
+        self.ranges.append((headers or {}).get("Range"))
+        answer = self.answers[url.rsplit("-", 2)[-2] + "-" + url.rsplit("-", 2)[-1].split(".")[0]]
+        return answer.pop(0) if isinstance(answer, list) else answer
 
 
 class GeoTestCase(unittest.TestCase):
@@ -178,6 +185,38 @@ class DownloadTests(GeoTestCase):
         self.assertEqual(self.target.read_bytes(), b"MMDB" * 100)
         validate.assert_called_once()
         self.assertEqual(sorted(os.listdir(self.dir.name)), ["dbip-city-lite.mmdb"])
+
+    def test_resumes_after_a_dropped_connection(self):
+        body = gzip.compress(os.urandom(3000) + b"MMDB" * 2000)
+        session = FakeSession({"2026-12": [FakeResponse(200, body, drop_after=300),
+                                           FakeResponse(206, body[300:], drop_after=1000),
+                                           FakeResponse(206, body[1300:])]})
+        with mock.patch.object(geoip, "_months", return_value=["2026-12"]), mock.patch.object(geoip, "_validate"), \
+                mock.patch.object(geoip.time, "sleep") as sleep:
+            geoip.download("city", session=session)
+        self.assertEqual(session.ranges, [None, "bytes=300-", "bytes=1300-"])
+        self.assertEqual(self.target.read_bytes(), gzip.decompress(body))
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_server_ignoring_range_starts_over(self):
+        raw = os.urandom(2000)  # random bytes do not compress, so the drop lands mid-file
+        body = gzip.compress(raw)
+        session = FakeSession({"2026-12": [FakeResponse(200, body, drop_after=100), FakeResponse(200, body)]})
+        with mock.patch.object(geoip, "_months", return_value=["2026-12"]), mock.patch.object(geoip, "_validate"), \
+                mock.patch.object(geoip.time, "sleep"):
+            geoip.download("city", session=session)
+        self.assertEqual(session.ranges, [None, "bytes=100-"])
+        self.assertEqual(self.target.read_bytes(), raw)
+
+    def test_gives_up_when_no_data_arrives(self):
+        body = gzip.compress(os.urandom(2000))
+        answers = [FakeResponse(200, body, drop_after=50)] + [FakeResponse(206, body[50:], drop_after=0) for _ in range(9)]
+        session = FakeSession({"2026-12": answers})
+        with mock.patch.object(geoip, "_months", return_value=["2026-12"]), mock.patch.object(geoip.time, "sleep"):
+            with self.assertRaises(requests.exceptions.ChunkedEncodingError):
+                geoip.download("city", session=session)
+        self.assertEqual(len(session.urls), 1 + geoip.MAX_STALLED_RETRIES)
+        self.assertEqual(os.listdir(self.dir.name), [])
 
     def test_bad_download_keeps_the_current_file(self):
         self.target.write_bytes(b"current")
