@@ -387,7 +387,8 @@ def download_report_file_post(
 ):
     normalized_mode = _normalize_mode(payload.mode)
     fmt = (payload.format or "pdf").strip().lower()
-    findings = db.query(Finding).all()
+    scan = _scan_or_404(db, scan_job_id)  # this scan's findings only (it used to export every finding)
+    findings = db.query(Finding).filter(Finding.scan_id == scan.id).all()
 
     if fmt == "csv":
         csv_data = export_findings_csv(findings)

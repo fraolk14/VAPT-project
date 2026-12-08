@@ -222,6 +222,69 @@ privacy-sensitive installations).
 (`python -m unittest discover -s tests -t .` with `ENV=development`), the frontend lint and build,
 and a build of both images (not pushed). Actions are pinned to commit SHAs; update them deliberately.
 
+## Known CVEs for detected versions
+
+Network scans look up the CVEs that NVD lists for each exact product version Nmap identifies. For
+example, `Apache httpd 2.4.25` becomes `cpe:2.3:a:apache:http_server:2.4.25` and NVD returns the CVEs
+whose affected-version ranges include it. Each host and port with matches gets one finding,
+"<product> <version>: known vulnerabilities for this version". The finding lists the most important
+CVEs first: those on CISA's Known Exploited Vulnerabilities list, then the highest CVSS scores.
+
+- Distribution builds (Debian, Ubuntu, RHEL and similar) often backport fixes without changing the
+  version. Their matches are reported with lower confidence, and their severity is capped (medium, or
+  high when a known-exploited CVE is among them) until the package patch level is confirmed. A
+  credentialed scan confirms it.
+- Answers are cached in the `cpe_cve_cache` table for `NVD_CPE_CACHE_DAYS` (7 days by default). Hosts
+  running the same build share one lookup.
+- Without an API key, NVD allows 5 requests per 30 seconds, so a scan that finds 30 new versions
+  spends about 3 minutes on this step. Set `NVD_API_KEY` (free) to raise the limit tenfold.
+- If NVD can't be reached, the scan still completes and records a warning in its metadata. On
+  installations without internet access, set `NVD_VERSION_MATCH=off`.
+
+## Threat feeds
+
+- abuse.ch (MalwareBazaar, URLhaus and ThreatFox) requires a free Auth-Key for its APIs and exports.
+  Request one at https://auth.abuse.ch/ and set `ABUSECH_API_KEY`. Without a key, these feeds show as not
+  configured and are not contacted.
+- External feeds are cached in memory, and pages are served from the cache. Once data is cached, an
+  expired entry is still served while a background thread refreshes it. Only the first view after a
+  restart waits for the internet.
+
+## Web scan pace and Nuclei
+
+Each web scan runs at a pace: `polite`, `balanced`, `normal` or `fast`. The default, `auto`, uses
+`fast` for internal hosts and `balanced` for public sites. Setting `WEB_SCAN_PACE` to a preset applies
+it to every scan.
+
+- The pace sets ZAP's threads and the request rate of Katana and Nuclei.
+- `normal` and `fast` run Nuclei's full HTTP template set, about 25,700 requests including every CVE
+  template. At `fast`'s 60 requests a second that takes about 7 minutes per site, and it is usually
+  the longest part of a scan of a small lab app.
+- `polite` and `balanced` run the generic checks (exposures, misconfigurations, default logins and
+  takeovers) plus only the critical CVE templates.
+- On a lab-only installation, `NUCLEI_RATE_LIMIT` (requests per second) shortens this. It applies to
+  every pace, so leave it unset where the platform also scans production hosts.
+
+The CVE templates are not filtered by detected technology: Nuclei's own detection recognises too few
+applications (on DVWA it found neither PHP nor DVWA), so filtering would silently skip real checks.
+
+## Scanning lab targets
+
+The scan guard blocks the platform's own Docker network, because it holds the database, Redis, ZAP and
+the API itself. A deliberately vulnerable lab container attached to that network, such as DVWA or
+Juice Shop, is blocked too. There are two ways to scan one:
+
+1. **Preferred:** put the lab on its own network that the API and ZAP also join. The guard does not
+   block that network. For example:
+   `docker network create vap-lab`, then `docker network connect vap-lab dvwa`, then connect the API
+   and ZAP containers to `vap-lab` (or add `vap-lab` as an external network for `api` and `zap` in a
+   compose override), and scan the lab by its `vap-lab` address.
+2. Allow specific lab targets with `SCAN_ALLOWED_TARGETS=dvwa,juice-shop` (host names, IPs or
+   CIDRs). This never unblocks the platform's own services, loopback or cloud metadata.
+
+`SCAN_ALLOW_PLATFORM_TARGETS=true` lifts the block on the whole platform network; loopback and cloud
+metadata stay blocked. `SCAN_BLOCKED_CIDRS` adds ranges that must never be scanned.
+
 ## Persistent data
 
 Report branding and uploads live in the `vap_data` volume (`/app/app/data`). They are no longer

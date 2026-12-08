@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Iterable
 from urllib.parse import urlparse
 from app.models.finding import Finding
+from app.services.vulnerability_correlation import clean_compliance_map
 
 try:
     from reportlab.lib import colors
@@ -114,7 +115,7 @@ def _serialize_finding(finding: Finding) -> dict:
         "status": finding.status,
         "cvss_score": finding.cvss_score,
         "cve_id": finding.cve_id,
-        "compliance_map": finding.compliance_map or [],
+        "compliance_map": clean_compliance_map(finding.compliance_map),
         "remediation": finding.remediation,
         "target": target,
         "asset_name": metadata.get("asset_name") or metadata.get("hostname") or target,
@@ -210,7 +211,7 @@ def summarize_findings(findings: Iterable[Finding]) -> dict:
     finding_list = list(findings)
     severity_counts = Counter((finding.severity or "info").lower() for finding in finding_list)
     source_counts = Counter(finding.source for finding in finding_list)
-    compliance_counts = Counter(item for finding in finding_list for item in (finding.compliance_map or []))
+    compliance_counts = Counter(item for finding in finding_list for item in clean_compliance_map(finding.compliance_map))
     top_items = sorted(
         finding_list,
         key=lambda finding: ((finding.cvss_score or 0), SEVERITY_ORDER.get((finding.severity or "info").lower(), 0)),
@@ -1067,7 +1068,7 @@ def export_findings_docx(
         document.add_paragraph("No host-level compliance posture information was available for the selected scope.")
 
     document.add_heading("9. Compliance impact and re-test guidance", level=2)
-    compliance_counts = Counter(tag for item in serialized_findings for tag in (item.get("compliance_map") or []))
+    compliance_counts = Counter(tag for item in serialized_findings for tag in clean_compliance_map(item.get("compliance_map")))
     if compliance_counts:
         for tag, count in compliance_counts.most_common(10):
             document.add_paragraph(f"• {tag}: {count} related finding(s)")

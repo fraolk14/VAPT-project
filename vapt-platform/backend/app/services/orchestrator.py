@@ -405,9 +405,25 @@ def _store_findings_scoped(db: Session, scan: Scan, normalized_findings: list[di
         "finding_count": len(correlated_findings),
         "sources": [scan.tool],
         "target": scan.target,
-        "correlation_sources": ["OSV", "NVD", "MITRE CVE", "Greenbone Community Feed", "NASL", "Snyk Security Database"],
+        "correlation_sources": used_correlation_sources(correlated_findings),
         "ingested": True,
     }
+
+
+_SOURCE_LABELS = {"nvd": "NVD", "osv": "OSV", "local_cve_catalog": "Local CVE catalog",
+                  "greenbone_feed": "Greenbone Community Feed", "nasl": "Greenbone NASL tests"}
+
+
+def used_correlation_sources(findings: list[dict[str, Any]]) -> list[str]:
+    """The data sources that actually contributed to these findings (not merely linked to)."""
+    used: list[str] = []
+    for item in findings:
+        metadata = item.get("metadata") or {}
+        if metadata.get("version_match"):
+            used.append("NVD (CVEs for the detected version)")
+        sources = (metadata.get("correlation") or {}).get("sources") or {}
+        used.extend(_SOURCE_LABELS.get(key, key) for key, state in sources.items() if state == "matched")
+    return list(dict.fromkeys(used))
 
 
 def replace_scan_findings(db: Session, scan: Scan, normalized_findings: list[dict[str, Any]]) -> Scan:
@@ -590,7 +606,25 @@ def run_direct_network_scan(db: Session, scan: Scan) -> Scan:
             socket_count=len(socket_findings),
         )
 
-        _update_progress(90, f"📊 Correlation complete: {len(correlated)} unique findings (Nmap: {len(nmap_findings)}, Socket: {len(socket_findings)}).")
+        _update_progress(80, f"📊 Correlation complete: {len(correlated)} unique findings (Nmap: {len(nmap_findings)}, Socket: {len(socket_findings)}).")
+
+        # ── Known CVEs for the exact product versions Nmap identified (NVD, by CPE) ──
+        version_summary: dict[str, Any] = {}
+        if nmap_findings:
+            from app.services.version_cves import version_cve_findings
+
+            version_db = SessionLocal()
+            try:
+                version_findings, version_summary = version_cve_findings(
+                    version_db, nmap_findings, progress=lambda message: _update_progress(85, f"🧬 {message}"))
+                correlated = correlated + version_findings
+            except Exception as exc:  # never lose the scan over an enrichment step
+                version_db.rollback()
+                version_summary = {"status": "error", "warning": f"Known-CVE lookup failed: {exc}"}
+            finally:
+                version_db.close()
+
+        _update_progress(90, f"📊 Saving {len(correlated)} findings…")
 
         # ── Store correlated findings with fresh DB session ────────────────────
         finish_db = SessionLocal()
@@ -618,6 +652,9 @@ def run_direct_network_scan(db: Session, scan: Scan) -> Scan:
                     "correlation": correlation_summary,
                     "nmap_available": nmap_meta.get("nmap_available", False),
                     "scan_depth": "deep",
+                    **({"version_cves": version_summary} if version_summary else {}),
+                    **({"scan_warnings": list((target_scan.engine_metadata or {}).get("scan_warnings") or [])
+                        + [version_summary["warning"]]} if version_summary.get("warning") else {}),
                     **({"authenticated_checks": {
                         "hosts": len(credential_results),
                         "authenticated": sum(1 for r in credential_results if r.get("authenticated")),
