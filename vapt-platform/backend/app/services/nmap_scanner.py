@@ -251,6 +251,8 @@ def _parse_host(host_elem: ET.Element) -> list[dict[str, Any]]:
         svc_version = svc_elem.attrib.get("version", "") if svc_elem is not None else ""
         svc_extra = svc_elem.attrib.get("extrainfo", "") if svc_elem is not None else ""
         tunnel = svc_elem.attrib.get("tunnel", "") if svc_elem is not None else ""
+        # e.g. cpe:/a:apache:http_server:2.4.25 — used to look up CVEs for this exact version (version_cves)
+        svc_cpes = [c.text.strip() for c in svc_elem.findall("cpe") if c.text] if svc_elem is not None else []
 
         # Override bad service name using fingerprint evidence
         svc_name = _resolve_service_from_fingerprint(port_elem, svc_name)
@@ -285,6 +287,7 @@ def _parse_host(host_elem: ET.Element) -> list[dict[str, Any]]:
                 "nmap_version": svc_version,
                 "nmap_extrainfo": svc_extra,
                 "nmap_tunnel": tunnel,
+                "nmap_cpe": svc_cpes,
                 "hostname": hostname,
             },
         ))

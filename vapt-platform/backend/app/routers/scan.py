@@ -1,3 +1,5 @@
+import uuid
+
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
@@ -239,6 +241,18 @@ def list_scans(db: Session = Depends(get_db)):
         .order_by(Scan.created_at.desc())
         .all()
     )
+
+
+@router.get("/{scan_id}", response_model=ScanResponse)
+def get_scan(scan_id: str, db: Session = Depends(get_db)):
+    """One scan (the list endpoint returns all of them)."""
+    try:
+        scan = db.get(Scan, uuid.UUID(scan_id))
+    except ValueError:
+        scan = None
+    if scan is None:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    return scan
 
 
 @router.get("/{scan_id}/debug", response_model=ScanDebugResponse)

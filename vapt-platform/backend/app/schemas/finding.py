@@ -47,6 +47,12 @@ class FindingOut(BaseModel):
     risk_expires_at: Optional[datetime] = None
     comment_count: int = 0
 
+    @field_validator("compliance_map", mode="before")
+    @classmethod
+    def _drop_source_labels(cls, value):
+        from app.services.vulnerability_correlation import clean_compliance_map
+
+        return clean_compliance_map(value)
 
     class Config:
         from_attributes = True

@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -200,9 +201,12 @@ def _threatfox() -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def _build() -> dict:
-    dshield = _dshield_sources()
-    feodo = _feodo()
-    threatfox = _threatfox()
+    # The feeds are independent: fetch them side by side so a cold map costs the slowest feed, not the sum.
+    with ThreadPoolExecutor(max_workers=7, thread_name_prefix="threatmap") as pool:
+        jobs = {name: pool.submit(fn) for name, fn in (
+            ("dshield", _dshield_sources), ("feodo", _feodo), ("threatfox", _threatfox), ("ports", _dshield_ports),
+            ("infocon", _infocon), ("home", home_location), ("victims", recent_victims))}
+        dshield, feodo, threatfox = jobs["dshield"].result(), jobs["feodo"].result(), jobs["threatfox"].result()
 
     ips = [r["ip"] for r in dshield] + [r["ip_address"] for r in feodo] + [str(r.get("ioc", "")).split(":")[0] for r in threatfox]
     geo = geolocate(ips)
@@ -241,12 +245,23 @@ def _build() -> dict:
 
     return {
         "generated_at": _now().isoformat(),
-        "home": home_location(),
+        "home": jobs["home"].result(),
         "sources": sources,
-        "top_ports": _dshield_ports(),
-        "infocon": _infocon(),
+        "top_ports": jobs["ports"].result(),
+        "infocon": jobs["infocon"].result(),
         "feeds": dict(_feed_status),
     }
+
+
+def _rebuild_in_background() -> None:
+    try:
+        data = _build()
+        with _lock:
+            _cache["data"], _cache["at"] = data, time.time()
+    except Exception:  # keep serving the previous map
+        pass
+    finally:
+        _cache["refreshing"] = False
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +271,7 @@ def _build() -> dict:
 
 RANSOMWARE_LIVE = os.getenv("RANSOMWARE_LIVE_API", "https://api.ransomware.live/v2")
 _victim_cache: dict[str, tuple[float, list[dict]]] = {}
+_victims_refreshing: set[str] = set()
 
 
 def _victim(row: dict) -> dict:
@@ -275,6 +291,21 @@ def _fetch_victims(path: str, ttl: int, timeout: int) -> list[dict]:
     cached = _victim_cache.get(path)
     if cached and time.time() - cached[0] < ttl:
         return cached[1]
+    if cached and path not in _victims_refreshing:  # serve what we have; refresh without blocking the page
+        _victims_refreshing.add(path)
+
+        def _refresh() -> None:
+            try:
+                _download_victims(path, timeout, None)
+            finally:
+                _victims_refreshing.discard(path)
+
+        threading.Thread(target=_refresh, daemon=True).start()
+        return cached[1]
+    return _download_victims(path, timeout, cached)
+
+
+def _download_victims(path: str, timeout: int, cached: tuple[float, list[dict]] | None) -> list[dict]:
     try:
         r = requests.get(f"{RANSOMWARE_LIVE}/{path}", headers=USER_AGENT, timeout=timeout)
         r.raise_for_status()
@@ -464,9 +495,12 @@ def country_detail(cc: str, window: str = "7d") -> dict:
 def get_live_map(window: str = "7d") -> dict:
     """Cached live map, filtered to sources last seen inside the window (24h / 7d / 30d)."""
     with _lock:
-        if not _cache["data"] or time.time() - _cache["at"] > CACHE_SECONDS:
+        if not _cache["data"]:  # first view after start-up: nothing to show yet, so build it now
             _cache["data"] = _build()
             _cache["at"] = time.time()
+        elif time.time() - _cache["at"] > CACHE_SECONDS and not _cache.get("refreshing"):
+            _cache["refreshing"] = True  # serve the current map; a background thread brings it up to date
+            threading.Thread(target=_rebuild_in_background, daemon=True).start()
         data = _cache["data"]
 
     days = {"24h": 1, "7d": 7, "30d": 30}.get(window, 7)

@@ -459,6 +459,7 @@ def generate_enrollment_token(
 def list_agent_devices(db: Session = Depends(get_db), _admin: User = Depends(require_admin)):
     """List all registered agent devices."""
     devices = db.query(AgentDevice).order_by(AgentDevice.last_seen.desc()).all()
+    now = datetime.now(timezone.utc)
     return [
         {
             "id": str(d.id),
@@ -466,6 +467,7 @@ def list_agent_devices(db: Session = Depends(get_db), _admin: User = Depends(req
             "hostname": d.hostname,
             "hardware_id": d.hardware_id,
             "status": d.status,
+            "health": agent_health(d.status, d.last_seen, now),
             "ip_address": d.ip_address,
             "os_info": d.os_info,
             "first_seen": d.first_seen,
@@ -473,6 +475,18 @@ def list_agent_devices(db: Session = Depends(get_db), _admin: User = Depends(req
         }
         for d in devices
     ]
+
+
+def agent_health(status: str | None, last_seen, now) -> str:
+    """online / stale / offline from the last check-in (agents check in every 4 hours), as the Agents page shows it."""
+    if status == "revoked":
+        return "revoked"
+    if last_seen is None:
+        return "offline"
+    if last_seen.tzinfo is None:
+        last_seen = last_seen.replace(tzinfo=timezone.utc)
+    hours = (now - last_seen).total_seconds() / 3600
+    return "online" if hours <= 4.5 else "stale" if hours <= 24 else "offline"
 
 
 @router.post("/devices/{device_id}/revoke")

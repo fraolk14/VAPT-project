@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-import csv
 import re
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import ipaddress
-import io
+import logging
 import os
 import socket
+import threading
+import time
 from typing import Iterable
 from urllib.parse import urlparse
 
@@ -192,11 +193,58 @@ MALWARE_KEYWORDS = {
 }
 
 DEFAULT_PRIVATE_NETWORK_COUNTRY = os.getenv("DEFAULT_PRIVATE_NETWORK_COUNTRY", "United States")
-URLHAUS_RECENT_FEED_URL = os.getenv("URLHAUS_RECENT_FEED_URL", "https://urlhaus.abuse.ch/downloads/csv_recent/")
+URLHAUS_RECENT_API_URL = os.getenv("URLHAUS_RECENT_API_URL", "https://urlhaus-api.abuse.ch/v1/urls/recent/")
 URLHAUS_RECENT_LIMIT = int(os.getenv("URLHAUS_RECENT_LIMIT", "360"))
 
 _geoip_cache: dict[str, str] = {}
-_urlhaus_cache: dict[str, object] = {"fetched_at": None, "rows": []}
+FEED_TTL_SECONDS = int(os.getenv("THREAT_FEED_TTL_SECONDS", "900"))
+FEED_RETRY_SECONDS = int(os.getenv("THREAT_FEED_RETRY_SECONDS", "300"))
+_feeds: dict[str, dict] = {}
+_feeds_lock = threading.Lock()
+
+
+def _run_feed(fetch) -> tuple[str, list[dict]]:
+    try:
+        return fetch()
+    except Exception as exc:  # network, HTTP errors, unexpected payloads
+        logging.getLogger(__name__).info("Threat feed fetch failed: %s", exc)
+        return "unavailable", []
+
+
+def _refresh_feed(name: str, fetch) -> None:
+    status, rows = _run_feed(fetch)
+    with _feeds_lock:
+        entry = _feeds.get(name) or {}
+        if status == "unavailable" and entry.get("status") == "connected":
+            # keep the last good data; try again after the retry interval
+            entry.update(at=time.monotonic() - FEED_TTL_SECONDS + FEED_RETRY_SECONDS, refreshing=False)
+        else:
+            _feeds[name] = {"at": time.monotonic(), "status": status, "rows": rows, "refreshing": False}
+
+
+def cached_feed(name: str, fetch) -> tuple[str, list[dict]]:
+    """Serve an external feed from memory so page loads never wait on the internet.
+
+    Good answers are kept for THREAT_FEED_TTL_SECONDS, failures for THREAT_FEED_RETRY_SECONDS. Once
+    something is cached, an expired entry is still served while one background thread refreshes it;
+    only the very first request waits for the fetch."""
+    with _feeds_lock:
+        entry = _feeds.get(name)
+        if entry:
+            ttl = FEED_TTL_SECONDS if entry["status"] == "connected" else FEED_RETRY_SECONDS
+            if time.monotonic() - entry["at"] >= ttl and not entry.get("refreshing"):
+                entry["refreshing"] = True
+                threading.Thread(target=_refresh_feed, args=(name, fetch), daemon=True).start()
+            return entry["status"], list(entry["rows"])
+    status, rows = _run_feed(fetch)
+    with _feeds_lock:
+        _feeds[name] = {"at": time.monotonic(), "status": status, "rows": rows, "refreshing": False}
+    return status, list(rows)
+
+
+def clear_feed_cache() -> None:
+    with _feeds_lock:
+        _feeds.clear()
 
 
 def _mitre_tags(finding: Finding) -> list[str]:
@@ -397,19 +445,26 @@ def _normalize_abusech_event(item: dict, base_url: str) -> dict:
         tags = [str(tag).strip() for tag in raw_tags if str(tag).strip()]
     else:
         tags = []
-    references = [ref for ref in [event.get("url"), event.get("urlhaus_link"), event.get("reference")] if ref]
+    sha256 = event.get("sha256_hash")  # MalwareBazaar sample
+    sample_link = f"https://bazaar.abuse.ch/sample/{sha256}/" if sha256 else None
+    references = [ref for ref in [event.get("url"), event.get("urlhaus_link"), event.get("reference"), sample_link] if ref]
+    sample_text = (" ".join(part for part in [event.get("file_type"), "sample", event.get("file_name"),
+                                              f"({event['signature']})" if event.get("signature") else None] if part)
+                   if sha256 else None)
     description = (
         event.get("description")
         or event.get("comment")
         or event.get("summary")
         or event.get("threat")
+        or sample_text
         or (references[0] if references else None)
         or "Feed event published by abuse.ch."
     )
-    created = event.get("date") or event.get("timestamp") or event.get("created") or event.get("dateadded")
+    created = (event.get("date") or event.get("timestamp") or event.get("created") or event.get("dateadded")
+               or event.get("first_seen"))
     return {
-        "id": str(event.get("id") or event.get("event_id") or ""),
-        "name": event.get("threat") or event.get("name") or "abuse.ch event",
+        "id": str(event.get("id") or event.get("event_id") or sha256 or ""),
+        "name": event.get("threat") or event.get("name") or event.get("signature") or event.get("file_type") or "abuse.ch event",
         "description": description,
         "modified": None if created in {None, ""} else str(created),
         "created": None if created in {None, ""} else str(created),
@@ -424,37 +479,35 @@ def _normalize_abusech_event(item: dict, base_url: str) -> dict:
     }
 
 
+def _abusech_key() -> str:
+    return os.getenv("ABUSECH_API_KEY", "").strip()
+
+
+def _fetch_malwarebazaar_recent(limit: int) -> tuple[str, list[dict]]:
+    base_url = os.getenv("ABUSECH_FEED_URL", "https://mb-api.abuse.ch/api/v1/").strip().rstrip("/") + "/"
+    if not base_url.strip("/") or not _abusech_key():
+        return "not_configured", []  # abuse.ch answers 401 without an Auth-Key (free at https://auth.abuse.ch/)
+    response = requests.post(
+        base_url,
+        data={"query": "get_recent", "selector": "100"},  # MalwareBazaar takes form data, not JSON
+        headers={"Accept": "application/json", "Auth-Key": _abusech_key()},
+        timeout=10,
+        verify=os.getenv("ABUSECH_VERIFY_SSL", "true").lower() == "true",
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if isinstance(payload, dict) and payload.get("query_status") == "no_results":
+        return "connected", []
+    data = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(data, list):
+        raise ValueError(f"unexpected MalwareBazaar answer: {str(payload)[:120]}")
+    return "connected", [_normalize_abusech_event(item, base_url) for item in data]
+
+
 def fetch_abusech_events(limit: int = 5) -> tuple[str, list[dict]]:
-    base_url = os.getenv("ABUSECH_FEED_URL", "https://mb-api.abuse.ch/api/v1/").strip().rstrip("/")
-    api_key = os.getenv("ABUSECH_API_KEY", "").strip()
-    verify_ssl = os.getenv("ABUSECH_VERIFY_SSL", "true").lower() == "true"
-    if not base_url:
-        return "not_configured", []
-
-    try:
-        headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if api_key:
-            headers["Auth-Key"] = api_key
-            headers["Authorization"] = api_key
-        response = requests.post(
-            base_url,
-            json={"query": "get_recent"},
-            headers=headers,
-            timeout=10,
-            verify=verify_ssl,
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except (requests.RequestException, ValueError):
-        return "unavailable", []
-
-    if isinstance(payload, dict):
-        data = payload.get("data")
-        if isinstance(data, list):
-            return "connected", [_normalize_abusech_event(item, base_url) for item in data[:limit]]
-    if isinstance(payload, list):
-        return "connected", [_normalize_abusech_event(item, base_url) for item in payload[:limit]]
-    return "unavailable", []
+    """Recent MalwareBazaar samples (cached; refreshed in the background)."""
+    status, rows = cached_feed("malwarebazaar", lambda: _fetch_malwarebazaar_recent(100))
+    return status, rows[:limit]
 
 
 def fetch_misp_events(limit: int = 5) -> tuple[str, list[dict]]:
@@ -591,27 +644,41 @@ def _resolve_country_from_host(host: str | None) -> str | None:
     return None
 
 
-def fetch_urlhaus_recent(limit: int = URLHAUS_RECENT_LIMIT) -> tuple[str, list[dict]]:
-    cached_rows = _urlhaus_cache.get("rows") or []
-    fetched_at = _urlhaus_cache.get("fetched_at")
-    if isinstance(fetched_at, datetime) and (datetime.now(timezone.utc) - fetched_at) < timedelta(minutes=10) and cached_rows:
-        return "connected", cached_rows[:limit]
+def _urlhaus_row(item: dict) -> dict:
+    """URLhaus API item -> the CSV column names the map and feed builders use."""
+    tags = item.get("tags")
+    return {
+        "id": str(item.get("id") or ""),
+        "dateadded": item.get("date_added") or "",
+        "url": item.get("url") or "",
+        "url_status": item.get("url_status") or "",
+        "last_online": item.get("last_online") or "",
+        "threat": item.get("threat") or "",
+        "tags": ",".join(str(t) for t in tags) if isinstance(tags, list) else (tags or ""),
+        "urlhaus_link": item.get("urlhaus_reference") or "",
+        "reporter": item.get("reporter") or "",
+        "host": item.get("host") or "",
+    }
 
-    try:
-        response = requests.get(URLHAUS_RECENT_FEED_URL, timeout=20)
-        response.raise_for_status()
-        lines = [line for line in response.text.splitlines() if line and not line.startswith("#")]
-        reader = csv.DictReader(io.StringIO("\n".join(lines)))
-        rows = []
-        for index, row in enumerate(reader):
-            if index >= limit:
-                break
-            rows.append(row)
-        _urlhaus_cache["fetched_at"] = datetime.now(timezone.utc)
-        _urlhaus_cache["rows"] = rows
-        return "connected", rows
-    except Exception:
-        return "unavailable", []
+
+def _fetch_urlhaus_recent() -> tuple[str, list[dict]]:
+    if not _abusech_key():
+        return "not_configured", []
+    response = requests.get(f"{URLHAUS_RECENT_API_URL.rstrip('/')}/limit/{min(max(URLHAUS_RECENT_LIMIT, 1), 1000)}/",
+                            headers={"Accept": "application/json", "Auth-Key": _abusech_key()}, timeout=20)
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("query_status") == "no_results":
+        return "connected", []
+    if payload.get("query_status") != "ok":
+        raise ValueError(f"URLhaus answered {payload.get('query_status')!r}")
+    return "connected", [_urlhaus_row(item) for item in payload.get("urls") or [] if isinstance(item, dict)]
+
+
+def fetch_urlhaus_recent(limit: int = URLHAUS_RECENT_LIMIT) -> tuple[str, list[dict]]:
+    """Malware URLs URLhaus added recently (cached; refreshed in the background)."""
+    status, rows = cached_feed("urlhaus", _fetch_urlhaus_recent)
+    return status, rows[:limit]
 
 
 def _match_external_event_to_findings(name: str, description: str, references: list[str], findings: Iterable[Finding]) -> tuple[int, list[str]]:
@@ -816,27 +883,23 @@ def _infer_company_name(target_label: str | None, country: str, index: int = 0) 
     return _ENTERPRISE_ORGANIZATIONS[index % len(_ENTERPRISE_ORGANIZATIONS)]
 
 
-_threatfox_cache: dict[str, object] = {"fetched_at": None, "rows": []}
+def _fetch_threatfox_recent(days: int) -> tuple[str, list[dict]]:
+    if not _abusech_key():
+        return "not_configured", []
+    response = requests.post("https://threatfox-api.abuse.ch/api/v1/", json={"query": "get_iocs", "days": days},
+                             headers={"Accept": "application/json", "Auth-Key": _abusech_key()}, timeout=15)
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("query_status") == "no_result" or payload.get("query_status") == "no_results":
+        return "connected", []
+    if payload.get("query_status") != "ok":
+        raise ValueError(f"ThreatFox answered {payload.get('query_status')!r}")
+    return "connected", [row for row in payload.get("data") or [] if isinstance(row, dict)]
+
 
 def fetch_threatfox_recent(days: int = 1) -> tuple[str, list[dict]]:
-    cached_rows = _threatfox_cache.get("rows") or []
-    fetched_at = _threatfox_cache.get("fetched_at")
-    if isinstance(fetched_at, datetime) and (datetime.now(timezone.utc) - fetched_at) < timedelta(minutes=15) and cached_rows:
-        return "connected", cached_rows
-
-    try:
-        url = "https://threatfox-api.abuse.ch/v1/"
-        response = requests.post(url, json={"query": "get_iocs", "days": days}, timeout=15)
-        response.raise_for_status()
-        payload = response.json()
-        if isinstance(payload, dict) and payload.get("query_status") == "ok":
-            iocs = payload.get("data") or []
-            _threatfox_cache["fetched_at"] = datetime.now(timezone.utc)
-            _threatfox_cache["rows"] = iocs
-            return "connected", iocs
-    except Exception:
-        pass
-    return "unavailable", []
+    """ThreatFox IOCs from the last `days` days (cached; refreshed in the background)."""
+    return cached_feed(f"threatfox:{days}", lambda: _fetch_threatfox_recent(days))
 
 
 def _build_flow(
