@@ -66,10 +66,52 @@ def _own_container_networks() -> list:
 
 
 def blocked_networks() -> list:
+    """Every protected range: the always-blocked ones plus the platform's own Docker network(s)."""
+    return _always_blocked() + _platform_networks()
+
+
+def _always_blocked() -> list:
+    """Loopback, link-local / cloud metadata, multicast and SCAN_BLOCKED_CIDRS: never scannable."""
+    return [ipaddress.ip_network(n) for n in _ALWAYS_BLOCKED] + _env_networks("SCAN_BLOCKED_CIDRS")
+
+
+def _platform_networks() -> list:
+    """The platform's own Docker network(s). SCAN_ALLOW_PLATFORM_TARGETS=true lifts this block only."""
     if os.getenv("SCAN_ALLOW_PLATFORM_TARGETS", "false").lower() == "true":
-        return _env_networks("SCAN_BLOCKED_CIDRS")
-    nets = [ipaddress.ip_network(n) for n in _ALWAYS_BLOCKED]
-    return nets + _own_container_networks() + _env_networks("SCAN_BLOCKED_CIDRS")
+        return []
+    return _own_container_networks()
+
+
+def _lab_allow_list() -> tuple[set[str], list]:
+    """SCAN_ALLOWED_TARGETS: lab hosts (e.g. dvwa, juice-shop) or CIDRs that share the platform's Docker
+    network but may still be scanned. It never unblocks the platform's own services, loopback or metadata."""
+    names: set[str] = set()
+    nets: list = []
+    for item in os.getenv("SCAN_ALLOWED_TARGETS", "").split(","):
+        item = item.strip().lower().rstrip(".")
+        if not item:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            if item not in _PLATFORM_HOSTNAMES and not item.startswith("vapt-platform-"):
+                names.add(item)
+    return names, nets
+
+
+def _lab_allowed(pt: "ParsedTarget", ip=None, network=None) -> bool:
+    names, nets = _lab_allow_list()
+    if not names and not nets:
+        return False
+    if network is not None:
+        return any(network.version == n.version and network.subnet_of(n) for n in nets)
+    if pt.host and pt.host in names:
+        return True
+    if ip is None:
+        return False
+    if any(ip.version == n.version and ip in n for n in nets):
+        return True
+    return any(ip in _resolve(name) for name in names)  # e.g. 172.18.0.4 when "dvwa" is allowed
 
 
 @dataclass
@@ -158,17 +200,26 @@ def scope_mode(db: Session) -> str:
 def _denied_reason(pt: ParsedTarget) -> str | None:
     if pt.host and (pt.host in _PLATFORM_HOSTNAMES or pt.host.startswith("vapt-platform-") or pt.host.endswith(".localhost")):
         return f"'{pt.host}' is one of the platform's own services and cannot be scanned."
-    blocked = blocked_networks()
+    always, platform = _always_blocked(), _platform_networks()
+    lab_hint = " To scan a lab target on this network, list it in SCAN_ALLOWED_TARGETS (see docs/operations.md)."
     if pt.kind == "network":
-        for net in blocked:
+        for net in always:
             if pt.network.version == net.version and pt.network.overlaps(net):
                 return f"{pt.network} overlaps a protected range ({net}): loopback, link-local/cloud metadata or the platform's own network."
+        for net in platform:
+            if pt.network.version == net.version and pt.network.overlaps(net) and not _lab_allowed(pt, network=pt.network):
+                return (f"{pt.network} overlaps a protected range ({net}): loopback, link-local/cloud metadata or the "
+                        f"platform's own network.{lab_hint}")
         return None
     for ip in pt.resolved:
-        for net in blocked:
+        where = f" ({pt.host} resolves to {ip})" if pt.host and str(ip) != pt.host else ""
+        for net in always:
             if ip.version == net.version and ip in net:
-                where = f" ({pt.host} resolves to {ip})" if pt.host and str(ip) != pt.host else ""
                 return f"Target{where} is in a protected range ({net}): loopback, link-local/cloud metadata or the platform's own network."
+        for net in platform:
+            if ip.version == net.version and ip in net and not _lab_allowed(pt, ip=ip):
+                return (f"Target{where} is in a protected range ({net}): loopback, link-local/cloud metadata or the "
+                        f"platform's own network.{lab_hint}")
     return None
 
 

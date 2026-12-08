@@ -69,6 +69,33 @@ class ScopeRulesTests(unittest.TestCase):
         self.assertFalse(check_target(self.db, "169.254.0.0/24").allowed)
         self.assertFalse(check_target(self.db, "0.0.0.0/0").allowed)
 
+    def test_lab_targets_on_the_platform_network(self):
+        import ipaddress
+        import os
+
+        platform = [ipaddress.ip_network("172.18.0.0/16")]
+        lab_dns = {"dvwa": ["172.18.0.4"], "juice-shop": ["172.18.0.9"], "db": ["172.18.0.2"]}
+
+        def resolve(host):
+            return [ipaddress.ip_address(a) for a in lab_dns.get(host, _no_dns(host))]
+
+        with mock.patch("app.services.scope._own_container_networks", return_value=platform),                 mock.patch("app.services.scope._resolve", side_effect=resolve):
+            blocked = check_target(self.db, "http://dvwa")
+            self.assertFalse(blocked.allowed)
+            self.assertIn("SCAN_ALLOWED_TARGETS", blocked.reason)
+            with mock.patch.dict(os.environ, {"SCAN_ALLOWED_TARGETS": "dvwa, 172.18.0.9/32, db, 127.0.0.1"}):
+                self.assertTrue(check_target(self.db, "http://dvwa/login.php").allowed)
+                self.assertTrue(check_target(self.db, "172.18.0.4").allowed)  # dvwa's address
+                self.assertTrue(check_target(self.db, "http://juice-shop:3000").allowed)  # by CIDR
+                self.assertFalse(check_target(self.db, "172.18.0.5").allowed)  # other platform hosts stay blocked
+                self.assertFalse(check_target(self.db, "172.18.0.0/24").allowed)
+                self.assertFalse(check_target(self.db, "db").allowed)  # platform services can't be allow-listed
+                self.assertFalse(check_target(self.db, "127.0.0.1").allowed)  # nor loopback
+            with mock.patch.dict(os.environ, {"SCAN_ALLOW_PLATFORM_TARGETS": "true"}):
+                self.assertTrue(check_target(self.db, "172.18.0.5").allowed)
+                for target in ("127.0.0.1", "169.254.169.254", "http://sneaky.example.com/"):
+                    self.assertFalse(check_target(self.db, target).allowed, target)  # never lifted
+
     def test_enforce_mode_requires_matching_entry(self):
         self._enforce()
         self.assertFalse(check_target(self.db, "10.20.1.5").allowed)
