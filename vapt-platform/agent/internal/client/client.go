@@ -196,6 +196,7 @@ func (c *AgentClient) Enroll(token string, backendURL string) error {
 		"hardware_id":  hostname,
 		"os_info":      "Windows Endpoint",
 		"ip_addresses": collector.NetworkAddresses(), // the console only sees a NAT or Docker gateway address
+		"primary_ip":   collector.InternetIP(),
 	}
 	bodyBytes, _ := json.Marshal(reqBody)
 

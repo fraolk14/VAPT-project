@@ -34,7 +34,7 @@ func (m *vapService) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 	// network or a VPN is reported straight away rather than at the next 4-hourly check-in.
 	watch := &client.AddressWatch{}
 	checkin := func(reason string) {
-		addrs := collector.NetworkAddresses()
+		addrs := collector.AddressSnapshot()
 		cfg, _ := client.LoadConfigFromRegistry()
 		err := client.NewAgentClient(cfg).PerformCheckin()
 		if err != nil {
@@ -57,7 +57,7 @@ loop:
 			log.Println("Executing periodic VAP Agent checkin...")
 			checkin("Periodic")
 		case <-addressTicker.C:
-			if addrs := collector.NetworkAddresses(); watch.Changed(addrs, time.Now()) {
+			if addrs := collector.AddressSnapshot(); watch.Changed(addrs, time.Now()) {
 				log.Printf("Network addresses changed to %v; checking in now.\n", addrs)
 				checkin("Address-change")
 			}

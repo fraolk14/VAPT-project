@@ -1,5 +1,6 @@
 import os
 import hashlib
+import ipaddress
 import re
 import secrets
 import ssl
@@ -50,6 +51,8 @@ class EnrollRequest(BaseModel):
     # The PC's own IPv4 addresses (agents from December 2026 on). Through NAT or Docker the console
     # only sees a gateway address such as 172.18.0.1, so these give the endpoint's real address.
     ip_addresses: StrList = []
+    # The source address of the PC's default route: the one it actually uses for the internet.
+    primary_ip: str | None = None
 
 
 class EnrollResponse(BaseModel):
@@ -82,6 +85,7 @@ class AssetFactPayload(BaseModel):
     disk_total_gb: float | None = None
     disk_free_gb: float | None = None
     ip_addresses: StrList = []
+    primary_ip: str | None = None  # the address the PC uses for the internet (see EnrollRequest)
     mac_addresses: StrList = []
     username: str | None = None
     user_domain: str | None = None
@@ -101,12 +105,32 @@ class CheckinRequest(BaseModel):
     shadow_it_flags: DictList = []
 
 
-def get_preferred_physical_ip(ip_list: list[str] | None = None, fallback_ip: str | None = None) -> str:
+def _usable_address(value: str | None) -> str | None:
+    """value as a normalized IP address if it can identify the endpoint on a network, else None."""
+    try:
+        ip = ipaddress.ip_address(str(value or "").strip())
+    except ValueError:
+        return None
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return None
+    return str(ip)
+
+
+def get_preferred_physical_ip(ip_list: list[str] | None = None, fallback_ip: str | None = None,
+                              primary_ip: str | None = None) -> str:
     """
-    Extract the real physical LAN/WAN IP address from endpoint reported facts.
-    Prioritizes real physical LAN subnets (192.168.x.x, 10.x.x.x)
-    while discarding Docker bridge (172.17.x, 172.18.x, 172.19.x, 172.20.x), loopback, and APIPA.
+    The endpoint's address to show. Agents from December 2026 on report primary_ip, the source
+    address of the PC's default route, i.e. the address it actually uses for the internet; it wins,
+    so a virtual adapter (VMware, VirtualBox, Hyper-V) or an idle second network card is not picked.
+
+    For older agents: prefer real LAN subnets (192.168.x.x, then 10.x.x.x), discard Docker bridges
+    (172.17-172.20.x), loopback and APIPA, and rank x.x.x.1 lower: on an endpoint that is usually the
+    host side of a virtual network, not the address it uses.
     """
+    preferred = _usable_address(primary_ip)
+    if preferred:
+        return preferred
+
     candidates = []
     for ip in (ip_list or []):
         ip_str = str(ip).strip()
@@ -121,12 +145,14 @@ def get_preferred_physical_ip(ip_list: list[str] | None = None, fallback_ip: str
 
     def ip_rank(ip_str: str) -> int:
         if ip_str.startswith("192.168."):
-            return 100
-        if ip_str.startswith("10."):
-            return 90
-        if ip_str.startswith("172."):
-            return 50
-        return 10
+            rank = 100
+        elif ip_str.startswith("10."):
+            rank = 90
+        elif ip_str.startswith("172."):
+            rank = 50
+        else:
+            rank = 10
+        return rank - 20 if ip_str.endswith(".1") else rank
 
     if candidates:
         candidates.sort(key=ip_rank, reverse=True)
@@ -179,7 +205,7 @@ def enroll_agent_device(request: Request, payload: EnrollRequest, db: Session = 
     else:
         raw_ip = request.client.host if request.client else "Unknown IP"
 
-    client_ip = get_preferred_physical_ip(payload.ip_addresses, raw_ip)
+    client_ip = get_preferred_physical_ip(payload.ip_addresses, raw_ip, payload.primary_ip)
 
     # The server always assigns the device identity. A client-supplied hardware_id is stored
     # for reference only, so one enrollment token can never overwrite another device's key.
@@ -270,7 +296,7 @@ def agent_checkin(
 
         # Resolve real physical adapter IP (excluding Docker/virtual bridge subnets)
         raw_client_ip = request.client.host if (request and request.client) else None
-        primary_ip = get_preferred_physical_ip(payload.asset.ip_addresses, raw_client_ip)
+        primary_ip = get_preferred_physical_ip(payload.asset.ip_addresses, raw_client_ip, payload.asset.primary_ip)
 
         device.last_seen = datetime.now(timezone.utc)
         device.ip_address = primary_ip

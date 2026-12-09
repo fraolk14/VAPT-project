@@ -28,6 +28,7 @@ type AssetPayload struct {
 	DiskTotalGB      float64  `json:"disk_total_gb"`
 	DiskFreeGB       float64  `json:"disk_free_gb"`
 	IPAddresses      []string `json:"ip_addresses"`
+	PrimaryIP        string   `json:"primary_ip"` // the address used for the internet
 	MACAddresses     []string `json:"mac_addresses"`
 	Username         string   `json:"username"`
 	UserDomain       string   `json:"user_domain"`
@@ -51,6 +52,8 @@ type SoftwareItem struct {
 func CollectAssetProperties() (AssetPayload, []SoftwareItem, error) {
 	hostname, _ := os.Hostname()
 	ips, macs := getNetworkInterfaces()
+	primary := InternetIP()
+	ips = primaryFirst(ips, primary)
 	user, domain, sid := getLoggedOnUserSID()
 	osName, osVer := getOSVersionDetails()
 	mfr, model, serial, cpu, ramGB := getHardwareDetails()
@@ -70,6 +73,7 @@ func CollectAssetProperties() (AssetPayload, []SoftwareItem, error) {
 		DiskTotalGB:      diskTotal,
 		DiskFreeGB:       diskFree,
 		IPAddresses:      ips,
+		PrimaryIP:        primary,
 		MACAddresses:     macs,
 		Username:         user,
 		UserDomain:       domain,
@@ -88,7 +92,47 @@ func CollectAssetProperties() (AssetPayload, []SoftwareItem, error) {
 // enrollment: through NAT or Docker the console would otherwise record a gateway address.
 func NetworkAddresses() []string {
 	ips, _ := getNetworkInterfaces()
-	return ips
+	return primaryFirst(ips, InternetIP())
+}
+
+// InternetIP returns the IPv4 address this PC uses for internet traffic: the source address of its
+// best default route, as Windows picks it. Connecting a UDP socket sends no packet; it only asks the
+// routing table. It returns "" when the PC has no route to the internet.
+func InternetIP() string {
+	conn, err := net.Dial("udp4", "1.1.1.1:53")
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	addr, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok || addr.IP.IsLoopback() || addr.IP.IsUnspecified() || addr.IP.IsLinkLocalUnicast() {
+		return ""
+	}
+	return addr.IP.String()
+}
+
+// primaryFirst puts primary at the front of ips, adding it if it is missing.
+func primaryFirst(ips []string, primary string) []string {
+	if primary == "" {
+		return ips
+	}
+	out := []string{primary}
+	for _, ip := range ips {
+		if ip != primary {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// AddressSnapshot is what the service watches for changes: the internet-facing address and every
+// address, so a new default route with the same addresses (Ethernet plugged in, Wi-Fi off) counts too.
+func AddressSnapshot() []string {
+	ips, _ := getNetworkInterfaces()
+	if len(ips) == 0 {
+		return ips
+	}
+	return append([]string{"internet=" + InternetIP()}, ips...)
 }
 
 // getNetworkInterfaces never returns nil slices: the console reads JSON null as a missing list.
