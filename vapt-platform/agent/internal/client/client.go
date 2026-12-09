@@ -201,7 +201,7 @@ func (c *AgentClient) Enroll(token string, backendURL string) error {
 	enrollURL := strings.TrimRight(c.cfg.BackendURL, "/") + "/api/agent/enroll"
 	resp, err := c.httpClient.Post(enrollURL, "application/json", bytes.NewBuffer(bodyBytes))
 	if err != nil {
-		return fmt.Errorf("enrollment HTTP request failed: %w", err)
+		return fmt.Errorf("enrollment HTTP request failed: %w%s", err, certificateHint(err, c.cfg.TLSPinSHA256))
 	}
 	defer resp.Body.Close()
 

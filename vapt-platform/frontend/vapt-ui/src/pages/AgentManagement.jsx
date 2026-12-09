@@ -115,7 +115,8 @@ export default function AgentManagement({ canAdmin = true }) {
   const [notice, setNotice] = useState(null);
   const [ttl, setTtl] = useState(72);
   const [token, setToken] = useState(null);
-  const [method, setMethod] = useState("manual");
+  const [method, setMethod] = useState("script");
+  const [info, setInfo] = useState(null); // console certificate fingerprint + what the served agent supports
   const [filter, setFilter] = useState("all");
   const [query, setQuery] = useState("");
   const [now, setNow] = useState(() => Date.now());
@@ -148,6 +149,13 @@ export default function AgentManagement({ canAdmin = true }) {
     };
   }, [canAdmin, fetchDevices]);
 
+  useEffect(() => {
+    if (!canAdmin) return undefined;
+    let alive = true;
+    api.get("/agent/enrollment-info").then((res) => { if (alive) setInfo(res.data); }).catch(() => {});
+    return () => { alive = false; };
+  }, [canAdmin]);
+
   const fleet = useMemo(() => devices
     .map((d) => ({ ...d, health: healthOf(d, now) }))
     .sort((a, b) => new Date(b.last_seen || 0) - new Date(a.last_seen || 0)), [devices, now]);
@@ -171,8 +179,11 @@ export default function AgentManagement({ canAdmin = true }) {
     }
   };
 
+  // A self-signed or internal-CA console certificate is pinned by its fingerprint, so endpoints
+  // that do not trust it can still enroll (the install script does the same automatically).
+  const pin = serverUrl.startsWith("https://") ? info?.console_cert_sha256 : null;
   const manualCommand = token
-    ? `vap-agent.exe enroll --url "${serverUrl}" --token "${token.token}"\nvap-agent.exe install\nvap-agent.exe start`
+    ? `vap-agent.exe enroll --url "${serverUrl}" --token "${token.token}"${pin ? ` --cert-sha256 "${pin}"` : ""}\nvap-agent.exe install\nvap-agent.exe start`
     : "";
   const scriptHref = `/api/agent/installer-script?backend_url=${encodeURIComponent(serverUrl)}${token ? `&token=${encodeURIComponent(token.token)}` : ""}`;
 
@@ -242,6 +253,9 @@ export default function AgentManagement({ canAdmin = true }) {
           <div className="cc-grid">
             <section className="cc-panel cc-col--side ag-deploy" aria-label="Deploy agents">
               <header className="cc-panel__head"><h2>Deploy agents</h2></header>
+              {(info?.warnings || []).map((w) => (
+                <div key={w} className="so-notice so-notice--error" role="alert"><span>{w}</span></div>
+              ))}
 
               <ol className="ag-steps">
                 <li>
@@ -272,13 +286,13 @@ export default function AgentManagement({ canAdmin = true }) {
                 <li>
                   <h3>2 · Install on the endpoint</h3>
                   <div className="cc-range" role="group" aria-label="Install method">
+                    <button type="button" aria-pressed={method === "script"} onClick={() => setMethod("script")}>Install script</button>
                     <button type="button" aria-pressed={method === "manual"} onClick={() => setMethod("manual")}>Manual</button>
-                    <button type="button" aria-pressed={method === "script"} onClick={() => setMethod("script")}>Intune / GPO</button>
                   </div>
 
                   {method === "manual" ? (
                     <div className="ag-method">
-                      <p>Download the agent, then run these in an elevated prompt on the endpoint:</p>
+                      <p>Download the agent and put it in a permanent folder (the service runs it from there, e.g. <code className="cc-mono">C:\Program Files\VAP\Agent</code>), then run these in an elevated prompt in that folder:</p>
                       <a className="cc-btn" href="/api/agent/download" download>Download vap-agent.exe</a>
                       {token ? (
                         <div className="ag-code">
@@ -289,12 +303,16 @@ export default function AgentManagement({ canAdmin = true }) {
                     </div>
                   ) : (
                     <div className="ag-method">
-                      <p>A PowerShell script with this server's address{token ? " and your token" : ""} already filled in, for Intune or a GPO startup script.</p>
+                      <p>Recommended, for one PC or many (Intune or a GPO startup script). This server's address{token ? " and your token" : ""} are filled in. It removes any earlier agent, checks the download's SHA-256, pins this console's certificate, installs to Program Files, enrolls and starts the service.</p>
+                      <p className="cc-muted">Run it in an elevated PowerShell: <code className="cc-mono">powershell -ExecutionPolicy Bypass -File .\install-agent.ps1</code></p>
                       <a className="cc-btn" href={scriptHref} download>Download install-agent.ps1</a>
                       {!token && <p className="cc-muted">Generate a token first, or paste one into the script later.</p>}
                     </div>
                   )}
                   <p className="cc-muted ag-server">Agents will report to <code className="cc-mono">{serverUrl}</code>. This address must be reachable from the endpoints.</p>
+                  {pin && (
+                    <p className="cc-muted ag-server">Console certificate fingerprint (SHA-256): <code className="cc-mono" style={{ wordBreak: "break-all" }}>{pin}</code></p>
+                  )}
                 </li>
               </ol>
             </section>

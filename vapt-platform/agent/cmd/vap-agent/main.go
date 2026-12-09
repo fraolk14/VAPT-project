@@ -88,10 +88,17 @@ func main() {
 				pin = client.ReadTLSPinFromRegistry() // written by the GPO/Intune install script
 			}
 			cfg := client.Config{BackendURL: *url, TLSPinSHA256: pin}
+			if strings.HasPrefix(strings.ToLower(*url), "http://") {
+				log.Println("Warning: the console address uses plain HTTP; the agent key will travel unencrypted. Use the https:// address.")
+			}
 			cli := client.NewAgentClient(cfg)
 			if err := cli.Enroll(*token, *url); err != nil {
 				log.Fatalf("Enrollment failed: %v", err)
 			}
+			return
+
+		case "version", "--version", "-v":
+			fmt.Print(client.VersionText())
 			return
 
 		case "install":
@@ -148,14 +155,16 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println("VAP Windows Endpoint Agent v1.0.0")
+	fmt.Println("VAP Windows Endpoint Agent")
 	fmt.Println("Usage:")
-	fmt.Println("  vap-agent.exe enroll --url <BACKEND_URL> --token <ENROLLMENT_TOKEN>")
+	fmt.Println("  vap-agent.exe enroll --url <CONSOLE_URL> --token <ENROLLMENT_TOKEN> [--cert-sha256 <FINGERPRINT>]")
+	fmt.Println("                           # the console's Agents page shows this command filled in")
 	fmt.Println("  vap-agent.exe install    # Install Windows Service")
 	fmt.Println("  vap-agent.exe start      # Start Windows Service")
 	fmt.Println("  vap-agent.exe stop       # Stop Windows Service")
 	fmt.Println("  vap-agent.exe uninstall  # Uninstall Windows Service")
 	fmt.Println("  vap-agent.exe run        # Perform one-time checkin in foreground")
+	fmt.Println("  vap-agent.exe version    # Show this build's features and source commit")
 }
 
 func runService() {

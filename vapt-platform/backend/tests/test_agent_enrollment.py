@@ -73,5 +73,93 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertNotIn("calc", injected)
 
 
+CURRENT_AGENT = (b"MZ...VAP_AGENT_FEATURES=tls-pin;...build\tvcs.revision=2483e4e5351582152ef27b8f2aa435ee1c398920\n"
+                 b"build\tvcs.time=2026-12-09T08:30:56Z\nbuild\tvcs.modified=false\n")
+OUTDATED_AGENT = b"MZ...an agent built before certificate pinning..."
+
+
+class ServedAgentTests(unittest.TestCase):
+    """The console tells admins (and the install script) when the agent it hands out cannot enroll."""
+
+    def setUp(self):
+        import tempfile
+
+        self.client, self.Session = make_client(
+            auth_router.router, agent_router.router,
+            extra_tables=["agent_devices", "agent_enrollment_tokens", "assets"],
+        )
+        add_user(self.Session, "root", role="admin")
+        token = self.client.post("/auth/login", data={"username": "root", "password": PW}).json()["access_token"]
+        self.headers = {"Authorization": f"Bearer {token}"}
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def serve(self, content):
+        import os
+        from unittest import mock
+
+        binary = None
+        if content is not None:
+            binary = os.path.join(self.tmp.name, f"agent-{len(content)}.exe")
+            with open(binary, "wb") as handle:
+                handle.write(content)
+        agent_router._HASH_CACHE.clear()
+        agent_router._INFO_CACHE.clear()
+        patches = [mock.patch.object(agent_router, "_agent_binary_path", return_value=binary),
+                   mock.patch.object(agent_router, "console_certificate_sha256", return_value="C4" * 32)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_enrollment_info_for_a_current_agent(self):
+        self.serve(CURRENT_AGENT)
+        info = self.client.get("/agent/enrollment-info", headers=self.headers).json()
+        self.assertEqual(info["console_cert_sha256"], "C4" * 32)
+        self.assertTrue(info["agent"]["supports_tls_pin"])
+        self.assertEqual(info["agent"]["features"], ["tls-pin"])
+        self.assertEqual(info["agent"]["commit"], "2483e4e5351582152ef27b8f2aa435ee1c398920")
+        self.assertEqual(info["agent"]["commit_time"], "2026-12-09T08:30:56Z")
+        self.assertIs(info["agent"]["uncommitted_changes"], False)
+        self.assertEqual(info["warnings"], [])
+        self.assertEqual(self.client.get("/agent/enrollment-info").status_code, 401)  # admins only
+
+    def test_enrollment_info_warns_about_an_outdated_or_missing_agent(self):
+        self.serve(OUTDATED_AGENT)
+        info = self.client.get("/agent/enrollment-info", headers=self.headers).json()
+        self.assertFalse(info["agent"]["supports_tls_pin"])
+        self.assertEqual(info["agent"]["features"], [])
+        self.assertIn("out of date", info["warnings"][0])
+        self.serve(None)
+        info = self.client.get("/agent/enrollment-info", headers=self.headers).json()
+        self.assertIsNone(info["agent"])
+        self.assertIn("no agent to hand out", info["warnings"][0])
+
+    def test_install_script_refuses_an_outdated_agent_and_cleans_up_old_installs(self):
+        params = {"token": "vap_tok_" + "a" * 32, "backend_url": "https://vap.example.test:18443"}
+        self.serve(OUTDATED_AGENT)
+        outdated = self.client.get("/agent/installer-script", params=params).text
+        self.assertIn('throw "The agent this console serves is out of date', outdated)
+        self.serve(CURRENT_AGENT)
+        current = self.client.get("/agent/installer-script", params=params).text
+        self.assertNotIn("out of date", current)
+        self.assertTrue(current.startswith("#Requires -RunAsAdministrator"))
+        self.assertIn("& sc.exe delete VAPAgent", current)  # an earlier service, wherever its .exe was
+        self.assertIn('Remove-Item -Path "HKLM:\\SOFTWARE\\VAP\\Agent"', current)
+        self.assertLess(current.index("sc.exe delete"), current.index('Set-ItemProperty -Path $RegPath -Name "TLSPinSHA256"'))
+        self.assertIn("SkipCertificateCheck", current)  # PowerShell 7 download, still SHA-256 checked
+        self.assertIn('--url "$BackendUrl" --token "$EnrollmentToken"', current)
+
+    def test_the_shipped_agent_can_pin_a_self_signed_console(self):
+        """backend/bin/vap-agent.exe is what every console hands out: rebuild it (agent/build_agent.cmd)
+        whenever the agent changes. An agent without tls-pin cannot enroll with a self-signed console."""
+        import os
+
+        shipped = os.path.join(os.path.dirname(__file__), "..", "bin", "vap-agent.exe")
+        if not os.path.exists(shipped):
+            self.skipTest("no agent binary in this checkout")
+        with open(shipped, "rb") as handle:
+            self.assertIn(b"VAP_AGENT_FEATURES=tls-pin", handle.read())
+
+
 if __name__ == "__main__":
     unittest.main()

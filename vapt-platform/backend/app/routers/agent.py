@@ -549,6 +549,46 @@ def agent_binary_sha256() -> str | None:
     return _HASH_CACHE[key]
 
 
+_FEATURES_RE = re.compile(rb"VAP_AGENT_FEATURES=([a-z0-9,\-]*);")
+_VCS_RE = {key: re.compile(rb"vcs\." + key.encode() + rb"=([0-9A-Za-z:\-]+)") for key in ("revision", "time", "modified")}
+_INFO_CACHE: dict[tuple[str, float, int], dict[str, Any]] = {}
+
+OUTDATED_AGENT = (
+    "The agent this console serves is out of date: it cannot pin this console's self-signed or internal-CA "
+    "certificate, so enrollment fails with 'certificate signed by unknown authority'. Rebuild it with "
+    "agent/build_agent.cmd (it writes backend/bin/vap-agent.exe), then rebuild the API image."
+)
+
+
+def agent_binary_info() -> dict[str, Any] | None:
+    """What the served agent can do, read from the .exe itself: the features it declares
+    (VAP_AGENT_FEATURES=...; agents built before December 2026 declare none) and the commit Go
+    stamped into it at build time."""
+    path = _agent_binary_path()
+    if not path:
+        return None
+    stat = os.stat(path)
+    key = (path, stat.st_mtime, stat.st_size)
+    if key not in _INFO_CACHE:
+        with open(path, "rb") as handle:
+            blob = handle.read()
+        found = _FEATURES_RE.search(blob)
+        features = [f for f in found.group(1).decode().split(",") if f] if found else []
+        vcs = {name: (m.group(1).decode() if (m := rx.search(blob)) else None) for name, rx in _VCS_RE.items()}
+        _INFO_CACHE.clear()
+        _INFO_CACHE[key] = {
+            "sha256": agent_binary_sha256(),
+            "size": stat.st_size,
+            "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+            "features": features,
+            "supports_tls_pin": "tls-pin" in features,
+            "commit": vcs["revision"],
+            "commit_time": vcs["time"],
+            "uncommitted_changes": {"true": True, "false": False}.get(vcs["modified"] or ""),
+        }
+    return _INFO_CACHE[key]
+
+
 def console_certificate_sha256() -> str | None:
     """SHA-256 of the console's TLS certificate (shared read-only from the frontend container), used
     to pin self-signed / internal-CA certificates in the installer and the agent."""
@@ -560,6 +600,21 @@ def console_certificate_sha256() -> str | None:
     except (OSError, ValueError):
         return None
     return hashlib.sha256(der).hexdigest().upper()
+
+
+@router.get("/enrollment-info")
+def enrollment_info(_admin: User = Depends(require_admin)):
+    """What the Agents page needs to hand endpoints a working enrollment: the console certificate's
+    fingerprint (for --cert-sha256) and whether the agent this console serves can use it."""
+    agent = agent_binary_info()
+    pin = console_certificate_sha256()
+    warnings = []
+    if agent is None:
+        warnings.append("This console has no agent to hand out. Build it with agent/build_agent.cmd "
+                        "(it writes backend/bin/vap-agent.exe), then rebuild the API image.")
+    elif pin and not agent["supports_tls_pin"]:
+        warnings.append(OUTDATED_AGENT)
+    return {"console_cert_sha256": pin, "agent": agent, "warnings": warnings}
 
 
 @router.get("/download")
@@ -630,12 +685,18 @@ def download_installer_script(
     binary_sha = agent_binary_sha256() or ""
     cert_sha = console_certificate_sha256() if safe_url.startswith("https://") else None
     pin_block = _PIN_HELPER if cert_sha else ""
+    agent = agent_binary_info()
+    outdated_block = (
+        f'throw "{OUTDATED_AGENT} Nothing was installed."\n' if cert_sha and agent and not agent["supports_tls_pin"] else ""
+    )
     http_warning = (
         'Write-Warning "The console address uses plain HTTP. The agent binary is still verified by its SHA-256, '
         'but the agent key will travel unencrypted. Use the https:// console address."\n'
         if safe_url.startswith("http://") else ""
     )
-    ps_content = f"""# VAP Windows Endpoint Agent - GPO / Intune Deployment Script
+    ps_content = f"""#Requires -RunAsAdministrator
+# VAP Windows Endpoint Agent - install script (one PC, or many through Intune / a GPO startup script).
+# Run it in an elevated prompt:  powershell -ExecutionPolicy Bypass -File .\\install-agent.ps1
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -645,7 +706,17 @@ $ExpectedSha256 = "{binary_sha}"
 $ServerCertSha256 = "{cert_sha or ''}"
 $InstallDir = "$env:ProgramFiles\\VAP\\Agent"
 $ExePath = "$InstallDir\\vap-agent.exe"
-{http_warning}{pin_block}
+{outdated_block}{http_warning}{pin_block}
+# Start clean: remove an earlier VAP Agent service (wherever its .exe was) and its old enrollment.
+$OldService = Get-Service -Name "VAPAgent" -ErrorAction SilentlyContinue
+if ($OldService) {{
+    Write-Host "Removing the existing VAP Agent service..."
+    if ($OldService.Status -ne "Stopped") {{ Stop-Service -Name "VAPAgent" -Force -ErrorAction SilentlyContinue }}
+    & sc.exe delete VAPAgent | Out-Null
+    Start-Sleep -Seconds 2
+}}
+Remove-Item -Path "HKLM:\\SOFTWARE\\VAP\\Agent" -Recurse -Force -ErrorAction SilentlyContinue
+
 Write-Host "Creating installation directory at $InstallDir..."
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 # Only SYSTEM (S-1-5-18) and Administrators (S-1-5-32-544) may read or change the agent and its key.
@@ -653,7 +724,10 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 Write-Host "Downloading VAP Agent binary..."
 $TempExe = "$InstallDir\\vap-agent.download"
-Invoke-WebRequest -UseBasicParsing -Uri "$BackendUrl/api/agent/download" -OutFile $TempExe
+$Download = @{{ UseBasicParsing = $true; Uri = "$BackendUrl/api/agent/download"; OutFile = $TempExe }}
+# PowerShell 7 ignores the certificate pin above; the file is still checked against its SHA-256 below.
+if ($ServerCertSha256 -and $PSVersionTable.PSVersion.Major -ge 6) {{ $Download.SkipCertificateCheck = $true }}
+Invoke-WebRequest @Download
 
 if (-not $ExpectedSha256) {{
     Remove-Item -Force $TempExe

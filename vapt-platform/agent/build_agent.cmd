@@ -1,23 +1,26 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
+rem Builds the Windows agent into backend\bin\vap-agent.exe, the file the console serves to endpoints.
+rem Run it whenever anything under agent\ changes, commit the new .exe, and rebuild the API image:
+rem the console warns on its Agents page when the .exe it serves is too old for its setup.
 
-echo [1/3] Navigating to Agent Directory...
 cd /d "%~dp0"
+set "GO=go"
+where go >nul 2>nul || set "GO=C:\Program Files\Go\bin\go.exe"
 
-echo [2/3] Downloading Go dependencies...
-"C:\Program Files\Go\bin\go.exe" get golang.org/x/sys/windows
-"C:\Program Files\Go\bin\go.exe" mod tidy
-
-echo [3/3] Compiling vap-agent.exe static binary...
-if not exist "..\backend\bin" mkdir "..\backend\bin"
-"C:\Program Files\Go\bin\go.exe" build -ldflags="-s -w" -o "..\backend\bin\vap-agent.exe" .\cmd\vap-agent\main.go
-
-if %ERRORLEVEL% EQU 0 (
-    echo.
-    echo SUCCESS: Compiled vap-agent.exe to backend\bin\vap-agent.exe
-    echo Code Signing Step (Documented for Production Pipeline):
-    echo   signtool.exe sign /fd SHA256 /a /tr http://timestamp.digicert.com ..\backend\bin\vap-agent.exe
-) else (
-    echo.
-    echo ERROR: Compilation failed with code %ERRORLEVEL%
+echo Building vap-agent.exe...
+set "GOOS=windows"
+set "GOARCH=amd64"
+set "CGO_ENABLED=0"
+"%GO%" build -trimpath -ldflags="-s -w" -o "..\backend\bin\vap-agent.exe" .\cmd\vap-agent
+if errorlevel 1 (
+    echo ERROR: the agent did not build.
+    exit /b 1
 )
+
+echo.
+echo Built ..\backend\bin\vap-agent.exe
+"..\backend\bin\vap-agent.exe" version
+echo.
+echo Next: commit backend\bin\vap-agent.exe and rebuild the API image (docker compose build api).
+echo Code signing for production: signtool.exe sign /fd SHA256 /a /tr http://timestamp.digicert.com ..\backend\bin\vap-agent.exe
