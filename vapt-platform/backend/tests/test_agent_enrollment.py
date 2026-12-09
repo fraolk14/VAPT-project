@@ -1,6 +1,7 @@
 import unittest
 
-from app.models.agent import AgentEnrollmentToken
+from app.models.agent import AgentDevice, AgentEnrollmentToken
+from app.models.asset import Asset
 from app.routers import agent as agent_router
 from app.routers import auth as auth_router
 from tests.auth_testkit import add_user, make_client
@@ -30,6 +31,32 @@ class EnrollmentTokenTests(unittest.TestCase):
         self.assertTrue(first.json()["agent_key"])
         second = self.client.post("/agent/enroll", json={"token": raw, "hostname": "pc-02"})
         self.assertEqual(second.status_code, 400)
+
+    def test_enrollment_records_the_address_the_agent_reports(self):
+        raw = self.client.post("/agent/tokens/generate", json={"ttl_hours": 2}, headers=self.headers).json()["token"]
+        # Through Docker the console sees the gateway (172.18.0.1); the agent reports its own addresses.
+        r = self.client.post("/agent/enroll", headers={"X-Forwarded-For": "172.18.0.1"},
+                             json={"token": raw, "hostname": "pc-03", "ip_addresses": ["172.31.16.1", "192.168.10.219"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        db = self.Session()
+        device_ip, asset_ip = db.query(AgentDevice).one().ip_address, db.query(Asset).one().ip_address
+        db.close()
+        self.assertEqual((device_ip, asset_ip), ("192.168.10.219", "192.168.10.219"))
+
+    def test_older_agents_still_enroll(self):
+        raw = self.client.post("/agent/tokens/generate", json={"ttl_hours": 2}, headers=self.headers).json()["token"]
+        r = self.client.post("/agent/enroll", json={"token": raw, "hostname": "pc-04", "ip_addresses": None})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_check_ins_with_empty_go_lists_are_accepted(self):
+        """A Go agent sends an empty list as null; on Windows 11 without wmic, installed_patches always was."""
+        payload = agent_router.CheckinRequest(
+            agent_id="dev", collected_at="2026-12-09T10:54:00Z",
+            asset={"hostname": "pc", "installed_patches": None, "ip_addresses": ["192.168.10.219"], "mac_addresses": None},
+            software_inventory=None, misconfigurations=None, shadow_it_flags=None,
+        )
+        self.assertEqual((payload.asset.installed_patches, payload.asset.mac_addresses, payload.software_inventory), ([], [], []))
+        self.assertEqual(agent_router.get_preferred_physical_ip(payload.asset.ip_addresses, "172.18.0.1"), "192.168.10.219")
 
     def test_stored_hash_cannot_be_used_as_token(self):
         self.client.post("/agent/tokens/generate", json={"ttl_hours": 2}, headers=self.headers)

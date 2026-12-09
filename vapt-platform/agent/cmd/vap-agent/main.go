@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"vap-agent/internal/client"
+	"vap-agent/internal/collector"
 )
 
 const serviceName = "VAPAgent"
@@ -29,26 +30,36 @@ func (m *vapService) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 
 	log.Println("VAP Agent Windows Service started.")
 
-	cfg, _ := client.LoadConfigFromRegistry()
-	agentClient := client.NewAgentClient(cfg)
-
-	// Perform initial checkin upon service startup
-	if err := agentClient.PerformCheckin(); err != nil {
-		log.Printf("Initial checkin warning: %v\n", err)
+	// The console keeps the address from the last check-in, so a new DHCP lease, another Wi-Fi
+	// network or a VPN is reported straight away rather than at the next 4-hourly check-in.
+	watch := &client.AddressWatch{}
+	checkin := func(reason string) {
+		addrs := collector.NetworkAddresses()
+		cfg, _ := client.LoadConfigFromRegistry()
+		err := client.NewAgentClient(cfg).PerformCheckin()
+		if err != nil {
+			log.Printf("%s checkin error: %v\n", reason, err)
+		}
+		watch.CheckedIn(addrs, err == nil, time.Now())
 	}
+
+	checkin("Initial")
 
 	ticker := time.NewTicker(4 * time.Hour)
 	defer ticker.Stop()
+	addressTicker := time.NewTicker(client.AddressPollInterval)
+	defer addressTicker.Stop()
 
 loop:
 	for {
 		select {
 		case <-ticker.C:
 			log.Println("Executing periodic VAP Agent checkin...")
-			cfg, _ = client.LoadConfigFromRegistry()
-			agentClient = client.NewAgentClient(cfg)
-			if err := agentClient.PerformCheckin(); err != nil {
-				log.Printf("Checkin error: %v\n", err)
+			checkin("Periodic")
+		case <-addressTicker.C:
+			if addrs := collector.NetworkAddresses(); watch.Changed(addrs, time.Now()) {
+				log.Printf("Network addresses changed to %v; checking in now.\n", addrs)
+				checkin("Address-change")
 			}
 		case c := <-r:
 			switch c.Cmd {

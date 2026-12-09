@@ -190,11 +190,12 @@ func (c *AgentClient) Enroll(token string, backendURL string) error {
 	}
 	hostname, _ := os.Hostname()
 
-	reqBody := map[string]string{
-		"token":       token,
-		"hostname":    hostname,
-		"hardware_id": hostname,
-		"os_info":     "Windows Endpoint",
+	reqBody := map[string]interface{}{
+		"token":        token,
+		"hostname":     hostname,
+		"hardware_id":  hostname,
+		"os_info":      "Windows Endpoint",
+		"ip_addresses": collector.NetworkAddresses(), // the console only sees a NAT or Docker gateway address
 	}
 	bodyBytes, _ := json.Marshal(reqBody)
 
@@ -235,6 +236,14 @@ func (c *AgentClient) Enroll(token string, backendURL string) error {
 	return nil
 }
 
+// nonNil makes an empty list encode as [] rather than null, which older consoles reject.
+func nonNil[T any](items []T) []T {
+	if items == nil {
+		return []T{}
+	}
+	return items
+}
+
 // PerformCheckin collects asset properties, misconfigurations, and shadow IT signals and posts to checkin endpoint
 func (c *AgentClient) PerformCheckin() error {
 	if c.cfg.AgentKey == "" || c.cfg.DeviceID == "" {
@@ -260,9 +269,9 @@ func (c *AgentClient) PerformCheckin() error {
 		"agent_id":           c.cfg.DeviceID,
 		"collected_at":       time.Now().UTC().Format(time.RFC3339),
 		"asset":              assetPayload,
-		"software_inventory": softwareList,
-		"misconfigurations":  misconfigs,
-		"shadow_it_flags":    shadowITFlags,
+		"software_inventory": nonNil(softwareList),
+		"misconfigurations":  nonNil(misconfigs),
+		"shadow_it_flags":    nonNil(shadowITFlags),
 	}
 
 	bodyBytes, err := json.Marshal(checkinData)

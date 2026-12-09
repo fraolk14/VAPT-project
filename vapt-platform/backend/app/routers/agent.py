@@ -5,12 +5,12 @@ import secrets
 import ssl
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from passlib.context import CryptContext
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -32,11 +32,24 @@ router = APIRouter(prefix="/agent", tags=["Windows Endpoint Agent"])
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 # Agent payload schemas
+def _null_as_empty(value: Any) -> Any:
+    # Go agents encode an empty slice as null (a PC where no hotfixes could be listed, say).
+    # Rejecting that turned away every check-in from such PCs, so read it as an empty list.
+    return [] if value is None else value
+
+
+StrList = Annotated[list[str], BeforeValidator(_null_as_empty)]
+DictList = Annotated[list[dict[str, Any]], BeforeValidator(_null_as_empty)]
+
+
 class EnrollRequest(BaseModel):
     token: str
     hostname: str
     hardware_id: str | None = None
     os_info: str | None = None
+    # The PC's own IPv4 addresses (agents from December 2026 on). Through NAT or Docker the console
+    # only sees a gateway address such as 172.18.0.1, so these give the endpoint's real address.
+    ip_addresses: StrList = []
 
 
 class EnrollResponse(BaseModel):
@@ -68,12 +81,12 @@ class AssetFactPayload(BaseModel):
     ram_gb: float | None = None
     disk_total_gb: float | None = None
     disk_free_gb: float | None = None
-    ip_addresses: list[str] = []
-    mac_addresses: list[str] = []
+    ip_addresses: StrList = []
+    mac_addresses: StrList = []
     username: str | None = None
     user_domain: str | None = None
     user_sid: str | None = None
-    installed_patches: list[str] = []
+    installed_patches: StrList = []
     bitlocker_status: str | None = None
     antivirus_status: str | None = None
     firewall_status: str | None = None
@@ -83,9 +96,9 @@ class CheckinRequest(BaseModel):
     agent_id: str
     collected_at: datetime
     asset: AssetFactPayload
-    software_inventory: list[dict[str, Any]] = []
-    misconfigurations: list[dict[str, Any]] = []
-    shadow_it_flags: list[dict[str, Any]] = []
+    software_inventory: DictList = []
+    misconfigurations: DictList = []
+    shadow_it_flags: DictList = []
 
 
 def get_preferred_physical_ip(ip_list: list[str] | None = None, fallback_ip: str | None = None) -> str:
@@ -166,7 +179,7 @@ def enroll_agent_device(request: Request, payload: EnrollRequest, db: Session = 
     else:
         raw_ip = request.client.host if request.client else "Unknown IP"
 
-    client_ip = get_preferred_physical_ip(None, raw_ip)
+    client_ip = get_preferred_physical_ip(payload.ip_addresses, raw_ip)
 
     # The server always assigns the device identity. A client-supplied hardware_id is stored
     # for reference only, so one enrollment token can never overwrite another device's key.
