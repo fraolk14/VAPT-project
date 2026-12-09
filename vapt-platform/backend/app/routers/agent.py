@@ -696,7 +696,8 @@ def download_installer_script(
     )
     ps_content = f"""#Requires -RunAsAdministrator
 # VAP Windows Endpoint Agent - install script (one PC, or many through Intune / a GPO startup script).
-# Run it in an elevated prompt:  powershell -ExecutionPolicy Bypass -File .\\install-agent.ps1
+# Run it in an administrator PowerShell by its full path (that prompt starts in C:\\Windows\\System32):
+#   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\\Downloads\\install-agent.ps1"
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -706,6 +707,10 @@ $ExpectedSha256 = "{binary_sha}"
 $ServerCertSha256 = "{cert_sha or ''}"
 $InstallDir = "$env:ProgramFiles\\VAP\\Agent"
 $ExePath = "$InstallDir\\vap-agent.exe"
+
+if ($EnrollmentToken -notmatch '^vap_tok_[0-9a-f]{{32}}$') {{
+    throw "This script has no enrollment token. On the console's Agents page, generate a token and download install-agent.ps1 again (or put the token in place of PASTE_ENROLLMENT_TOKEN_HERE above). Nothing was changed."
+}}
 {outdated_block}{http_warning}{pin_block}
 # Start clean: remove an earlier VAP Agent service (wherever its .exe was) and its old enrollment.
 $OldService = Get-Service -Name "VAPAgent" -ErrorAction SilentlyContinue

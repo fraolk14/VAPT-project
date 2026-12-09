@@ -185,6 +185,8 @@ export default function AgentManagement({ canAdmin = true }) {
   const manualCommand = token
     ? `vap-agent.exe enroll --url "${serverUrl}" --token "${token.token}"${pin ? ` --cert-sha256 "${pin}"` : ""}\nvap-agent.exe install\nvap-agent.exe start`
     : "";
+  // An administrator PowerShell starts in C:\Windows\System32, so the script is run by its full path.
+  const runScriptCommand = 'powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\\Downloads\\install-agent.ps1"';
   const scriptHref = `/api/agent/installer-script?backend_url=${encodeURIComponent(serverUrl)}${token ? `&token=${encodeURIComponent(token.token)}` : ""}`;
 
   const copy = async (text, what) => {
@@ -304,9 +306,14 @@ export default function AgentManagement({ canAdmin = true }) {
                   ) : (
                     <div className="ag-method">
                       <p>Recommended, for one PC or many (Intune or a GPO startup script). This server's address{token ? " and your token" : ""} are filled in. It removes any earlier agent, checks the download's SHA-256, pins this console's certificate, installs to Program Files, enrolls and starts the service.</p>
-                      <p className="cc-muted">Run it in an elevated PowerShell: <code className="cc-mono">powershell -ExecutionPolicy Bypass -File .\install-agent.ps1</code></p>
                       <a className="cc-btn" href={scriptHref} download>Download install-agent.ps1</a>
                       {!token && <p className="cc-muted">Generate a token first, or paste one into the script later.</p>}
+                      <p>Then run it in an administrator PowerShell, by its full path (that prompt starts in <code className="cc-mono">C:\Windows\System32</code>):</p>
+                      <div className="ag-code">
+                        <pre className="cc-mono">{runScriptCommand}</pre>
+                        <button type="button" className="cc-btn" onClick={() => copy(runScriptCommand, "Command")}>Copy</button>
+                      </div>
+                      <p className="cc-muted">If your browser saved it under another name, such as <code className="cc-mono">install-agent (1).ps1</code>, or in another folder, use that path.</p>
                     </div>
                   )}
                   <p className="cc-muted ag-server">Agents will report to <code className="cc-mono">{serverUrl}</code>. This address must be reachable from the endpoints.</p>

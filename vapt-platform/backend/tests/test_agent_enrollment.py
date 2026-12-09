@@ -148,6 +148,18 @@ class ServedAgentTests(unittest.TestCase):
         self.assertLess(current.index("sc.exe delete"), current.index('Set-ItemProperty -Path $RegPath -Name "TLSPinSHA256"'))
         self.assertIn("SkipCertificateCheck", current)  # PowerShell 7 download, still SHA-256 checked
         self.assertIn('--url "$BackendUrl" --token "$EnrollmentToken"', current)
+        # An elevated prompt starts in System32, so the script says to run it by its full path.
+        self.assertIn('-File "$env:USERPROFILE\\Downloads\\install-agent.ps1"', current)
+        self.assertNotIn("-File .\\install-agent.ps1", current)
+
+    def test_install_script_without_a_token_stops_before_changing_anything(self):
+        self.serve(CURRENT_AGENT)
+        script = self.client.get("/agent/installer-script", params={"backend_url": "https://vap.example.test:18443"}).text
+        self.assertIn('$EnrollmentToken = "PASTE_ENROLLMENT_TOKEN_HERE"', script)
+        guard = script.index("if ($EnrollmentToken -notmatch '^vap_tok_[0-9a-f]{32}$')")
+        self.assertIn("has no enrollment token", script[guard:guard + 300])
+        self.assertLess(guard, script.index("sc.exe delete"))  # the old agent is kept until there is a token
+        self.assertLess(guard, script.index("New-Item"))
 
     def test_the_shipped_agent_can_pin_a_self_signed_console(self):
         """backend/bin/vap-agent.exe is what every console hands out: rebuild it (agent/build_agent.cmd)
