@@ -6,7 +6,8 @@ Sources (no API key needed unless noted):
   * abuse.ch Feodo Tracker — botnet command-and-control servers.
   * abuse.ch ThreatFox — recent malware IOCs (only when ABUSECH_API_KEY is set; abuse.ch now
     requires a free Auth-Key).
-IP addresses are geolocated with ip-api.com (batch) and cached.
+IP addresses are geolocated offline from a local database (DB-IP Lite by default, see geoip.py).
+Until that database is available, ip-api.com (batch) is used instead and its answers are cached.
 
 Nothing here is simulated: if a feed is unreachable, the map shows fewer points and the feed
 status says why.
@@ -25,9 +26,12 @@ from typing import Any
 
 import requests
 
+from app.services import geoip
+
 USER_AGENT = {"User-Agent": "VAPT-Platform-ThreatMap/1.0"}
 CACHE_SECONDS = int(os.getenv("THREATMAP_CACHE_SECONDS", "600"))
 GEO_TTL_SECONDS = 24 * 3600
+ONLINE_GEO_RETRY_SECONDS = 600  # after ip-api.com fails, leave it alone this long
 DSHIELD_LIMIT = int(os.getenv("THREATMAP_DSHIELD_LIMIT", "200"))
 
 PORT_NAMES = {
@@ -41,6 +45,7 @@ PORT_NAMES = {
 _lock = threading.Lock()
 _cache: dict[str, Any] = {"at": 0.0, "data": None}
 _geo_cache: dict[str, tuple[float, dict | None]] = {}
+_online_geo: dict[str, Any] = {"retry_at": 0.0, "error": ""}
 _feed_status: dict[str, dict[str, Any]] = {}
 
 
@@ -64,24 +69,44 @@ def _public(ip: str) -> bool:
 # Geolocation
 # ---------------------------------------------------------------------------
 
+def _online_geo_enabled() -> bool:
+    return os.getenv("THREATMAP_ONLINE_GEO", "on").strip().lower() not in {"off", "0", "false", "no"}
+
+
 def geolocate(ips: list[str]) -> dict[str, dict]:
-    """Batch-geolocate IPs (ip-api.com allows 100 per request, 15 requests per minute)."""
+    """Locate public IPs from the local database. Until it is available, ask ip-api.com instead."""
     now = time.time()
     result: dict[str, dict] = {}
     missing: list[str] = []
+    geoip.ensure_async()  # fetch or refresh the offline database in the background
+    local = geoip.available()
     for ip in dict.fromkeys(ips):
+        if not _public(ip):
+            continue
+        geo = geoip.lookup(ip) if local else None
+        if geo:
+            result[ip] = geo
+            continue
         cached = _geo_cache.get(ip)
         if cached and now - cached[0] < GEO_TTL_SECONDS:
             if cached[1]:
                 result[ip] = cached[1]
-        elif _public(ip):
+        elif not local:
             missing.append(ip)
-    for start in range(0, min(len(missing), 400), 100):
+    if missing and _online_geo_enabled() and now >= _online_geo["retry_at"]:
+        result.update(_geolocate_online(missing[:400], now))
+    return result
+
+
+def _geolocate_online(missing: list[str], now: float) -> dict[str, dict]:
+    """ip-api.com batch lookups: 100 IPs per request, 15 requests per minute, plain HTTP only."""
+    result: dict[str, dict] = {}
+    for start in range(0, len(missing), 100):
         chunk = missing[start:start + 100]
         try:
             response = requests.post(
                 "http://ip-api.com/batch?fields=status,query,country,countryCode,city,lat,lon,as,org",
-                json=chunk, headers=USER_AGENT, timeout=20,
+                json=chunk, headers=USER_AGENT, timeout=(4, 15),
             )
             response.raise_for_status()
             for row in response.json():
@@ -99,9 +124,38 @@ def geolocate(ips: list[str]) -> dict[str, dict]:
                 _geo_cache[ip] = (now, geo)
                 if geo:
                     result[ip] = geo
-        except Exception:
-            break  # rate-limited or offline: use what we have
+            _online_geo["error"] = ""
+        except Exception as exc:  # rate-limited, blocked or offline: use what we have and back off
+            _online_geo["retry_at"] = now + ONLINE_GEO_RETRY_SECONDS
+            _online_geo["error"] = type(exc).__name__
+            break
     return result
+
+
+def _geo_status(located: int) -> None:
+    """The geolocation entry in the feed list (it also carries the database's required credit)."""
+    local = geoip.status()
+    if local["status"] == "connected":
+        _feed_status["geoip"] = {**local, "count": located, "checked_at": _now().isoformat()}
+        return
+    if _online_geo_enabled() and located and not _online_geo["error"]:
+        detail = f"ip-api.com (online lookups). {local['detail']}"
+        _feed_status["geoip"] = {"status": "connected", "count": located, "detail": detail, "checked_at": _now().isoformat()}
+        return
+    detail = local["detail"]
+    if _online_geo["error"]:
+        detail += f" ip-api.com could not be reached ({_online_geo['error']})."
+    _feed_status["geoip"] = {"status": local["status"], "count": located, "detail": detail, "checked_at": _now().isoformat()}
+
+
+def _on_geoip_update() -> None:
+    """A new offline database arrived: rebuild the map on the next view, and look up home again."""
+    _cache["at"] = 0.0
+    if _cache.get("home") and _cache["home"][1] is None:
+        _cache.pop("home", None)
+
+
+geoip.on_update(_on_geoip_update)
 
 
 def home_location() -> dict:
@@ -109,7 +163,7 @@ def home_location() -> dict:
     ip = os.getenv("THREATMAP_HOME_IP", "").strip()
     if not ip:
         cached = _cache.get("home")
-        if cached and time.time() - cached[0] < GEO_TTL_SECONDS:
+        if cached and time.time() - cached[0] < (GEO_TTL_SECONDS if cached[1] else ONLINE_GEO_RETRY_SECONDS):
             return cached[1]
         from app.services.public_ip import public_ip
 
@@ -210,6 +264,7 @@ def _build() -> dict:
 
     ips = [r["ip"] for r in dshield] + [r["ip_address"] for r in feodo] + [str(r.get("ioc", "")).split(":")[0] for r in threatfox]
     geo = geolocate(ips)
+    _geo_status(len(geo))
 
     sources: list[dict] = []
     for r in dshield:

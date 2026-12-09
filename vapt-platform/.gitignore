@@ -21,3 +21,6 @@ Thumbs.db
 
 # Database dumps written by the backup service
 backups/
+
+# Offline IP geolocation databases, downloaded at runtime
+backend/app/data/geoip/

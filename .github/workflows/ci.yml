@@ -25,6 +25,7 @@ jobs:
     env:
       ENV: development        # tests use SQLite and a throwaway signing key
       PUBLIC_IP_LOOKUP: "off" # never call out to ipify from CI
+      GEOIP_DOWNLOAD: "off"   # never download the IP geolocation database from CI
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

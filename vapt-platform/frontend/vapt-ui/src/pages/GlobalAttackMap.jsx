@@ -633,9 +633,9 @@ export default function GlobalAttackMap() {
             <ul className="cc-list">
               {Object.entries(data?.feeds || {}).map(([name, f]) => (
                 <li key={name} className="am-feed">
-                  <span className={`cc-dot cc-dot--${f.status === "connected" ? "healthy" : f.status === "needs_key" ? "medium" : "down"}`} />
+                  <span className={`cc-dot cc-dot--${f.status === "connected" ? "healthy" : f.status === "needs_key" || f.status === "pending" ? "medium" : "down"}`} />
                   <span>
-                    <strong>{{ dshield: "SANS ISC / DShield", feodo: "abuse.ch Feodo Tracker", threatfox: "abuse.ch ThreatFox", ransomware_live: "ransomware.live" }[name] || name}</strong>
+                    <strong>{{ dshield: "SANS ISC / DShield", feodo: "abuse.ch Feodo Tracker", threatfox: "abuse.ch ThreatFox", ransomware_live: "ransomware.live", geoip: "IP geolocation" }[name] || name}</strong>
                     <span className="cc-muted am-feed__detail">{f.status === "connected" ? `${f.count} records · ${f.detail}` : f.detail}</span>
                   </span>
                 </li>
