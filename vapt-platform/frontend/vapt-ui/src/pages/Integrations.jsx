@@ -269,7 +269,8 @@ export default function Integrations({ canAdmin = false, canOperate = false }) {
                 </form>
               </details>
             ) : null}
-            <p className="an-note">Your SIEM or EDR sends events to <code className="cc-mono">POST {apiBase}/operations/monitoring/events</code> using a signed-in analyst's bearer token (long-lived API keys aren't supported yet). Matching events queue a real scan of the event's target, so only route targets you're authorized to test.</p>
+            <p className="an-note">Your SIEM or EDR sends events to <code className="cc-mono">POST {apiBase}/operations/monitoring/events</code> with an analyst&apos;s bearer token or an analyst-scoped API key (<code className="cc-mono">X-API-Key</code>). Matching events queue a real scan of the event&apos;s target, so only route targets you&apos;re authorized to test.</p>
+            <p className="an-note">IDS and firewall feeds (Suricata EVE alerts, pfSense firewall logs) go to <code className="cc-mono">POST {apiBase}/operations/monitoring/alerts</code> instead, in batches. They fill the attack map&apos;s &ldquo;Attacks aimed at&rdquo; table and never queue scans or open incidents. The operations guide shows how to forward them.</p>
             {monEvents.length ? (
               <>
                 <h3 className="an-subhead">Recent events</h3>
