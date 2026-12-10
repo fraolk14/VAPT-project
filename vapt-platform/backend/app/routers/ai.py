@@ -1,5 +1,8 @@
+import hashlib
+import json
+
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.database import get_db
 from app.models.finding import Finding
@@ -14,16 +17,37 @@ from app.schemas.ai import (
     AIFindingRecommendation,
     AIFindingRecommendationRequest,
     AIFindingRecommendationResponse,
+    AIJobResponse,
     AIRemediationResponse,
     AIRiskScoreResponse,
     AIStatusResponse,
     AIThreatIntelResponse,
     AIVulnerabilityInput,
+    AIWarmupResponse,
 )
-from app.services.ai import MODEL_ONLY_ANALYSES, ai_status, generate_ai_assistance, generate_finding_recommendations, is_nim_configured, run_structured_analysis
+from app.services import ai_jobs
+from app.services.ai import (
+    MODEL_ONLY_ANALYSES,
+    ai_status,
+    analysis_cache_key,
+    generate_ai_assistance,
+    generate_finding_recommendations,
+    is_nim_configured,
+    peek_cached_analysis,
+    run_structured_analysis,
+    warm_model,
+)
 from app.services.security import enforce_roles, get_current_user
 
 router = APIRouter(prefix="/ai", tags=["AI"])
+
+_RESPONSE_MODELS = {
+    "risk-score": AIRiskScoreResponse,
+    "explain": AIExplanationResponse,
+    "remediation": AIRemediationResponse,
+    "false-positive": AIFalsePositiveResponse,
+    "threat-intel": AIThreatIntelResponse,
+}
 
 
 def _finding_cves(finding: Finding) -> list[str]:
@@ -71,20 +95,30 @@ def _analysis_response(
     payload: AIVulnerabilityInput,
 ) -> AIAnalysisEnvelope:
     enforce_roles(current_user, "admin", "analyst", "viewer")
+    _require_offered(analysis_type)
+    try:
+        return _run_analysis(db, actor=current_user.username, analysis_type=analysis_type, payload=payload)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429 if "rate limit" in str(exc).lower() else 503, detail=str(exc)) from exc
+
+
+def _require_offered(analysis_type: str) -> None:
     if analysis_type in MODEL_ONLY_ANALYSES and not is_nim_configured():
         raise HTTPException(
             status_code=409,
             detail="This analysis needs an AI model (set NVIDIA_NIM_API_KEY). Without one it would only be a guess, so it isn't offered.",
         )
-    try:
-        provider, model, cached, data = run_structured_analysis(
-            db,
-            actor=current_user.username,
-            analysis_type=analysis_type,
-            request=payload,
-        )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=429 if "rate limit" in str(exc).lower() else 503, detail=str(exc)) from exc
+
+
+def _run_analysis(db: Session, *, actor: str, analysis_type: str, payload: AIVulnerabilityInput, progress=None) -> AIAnalysisEnvelope:
+    provider, model, cached, data = run_structured_analysis(
+        db,
+        actor=actor,
+        analysis_type=analysis_type,
+        request=payload,
+        progress=progress,
+    )
+    _RESPONSE_MODELS[analysis_type].model_validate(data)
     return AIAnalysisEnvelope(
         provider=provider,
         model=model,
@@ -92,6 +126,41 @@ def _analysis_response(
         analysis_type=analysis_type,
         data=data,
     )
+
+
+def _job_sessions(db: Session) -> sessionmaker:
+    """Sessions for a background job: the request's session closes when the response is sent."""
+    return sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False, expire_on_commit=False)
+
+
+def _load_finding(db: Session, finding_id: str) -> Finding:
+    import uuid
+
+    try:
+        finding = db.get(Finding, uuid.UUID(finding_id))
+    except ValueError:
+        finding = None
+    if not finding:
+        raise HTTPException(status_code=404, detail="Finding not found")
+    return finding
+
+
+def _selected_findings(db: Session, finding_ids: list[str]) -> list[Finding]:
+    import uuid
+
+    ids = []
+    for value in finding_ids:
+        try:
+            ids.append(uuid.UUID(str(value)))
+        except ValueError:
+            continue
+    return db.query(Finding).filter(Finding.id.in_(ids)).all() if ids else []
+
+
+def _scan_map(db: Session, findings: list[Finding]) -> dict[str, Scan]:
+    """The scans of these findings only (not every scan in the database)."""
+    ids = {f.scan_id for f in findings if f.scan_id}
+    return {str(scan.id): scan for scan in db.query(Scan).filter(Scan.id.in_(ids)).all()} if ids else {}
 
 
 @router.get("/status", response_model=AIStatusResponse)
@@ -164,14 +233,45 @@ def ai_assist(
     current_user: User = Depends(get_current_user),
 ):
     enforce_roles(current_user, "admin", "analyst", "viewer")
-    findings = db.query(Finding).filter(Finding.id.in_(payload.finding_ids)).all() if payload.finding_ids else []
-    scans = db.query(Scan).all()
-    scan_map = {str(scan.id): scan for scan in scans}
+    findings = _selected_findings(db, payload.finding_ids)
     try:
-        provider, model, content = generate_ai_assistance(payload.mode, payload.prompt or "", findings, scan_map, payload.context)
+        provider, model, content = generate_ai_assistance(payload.mode, payload.prompt or "", findings, _scan_map(db, findings), payload.context)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return AIAssistResponse(mode=payload.mode, content=content, model=model, provider=provider)
+
+
+@router.post("/assist/start", response_model=AIJobResponse)
+def start_ai_assist(
+    payload: AIAssistRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Like /ai/assist, but a model answer is written in the background: poll GET /ai/jobs/{job_id}."""
+    enforce_roles(current_user, "admin", "analyst", "viewer")
+    findings = _selected_findings(db, payload.finding_ids)
+    if not findings or not is_nim_configured():  # nothing for a model to do: the answer is immediate
+        provider, model, content = generate_ai_assistance(payload.mode, payload.prompt or "", findings, _scan_map(db, findings), payload.context)
+        result = AIAssistResponse(mode=payload.mode, content=content, model=model, provider=provider)
+        return AIJobResponse(analysis_type="assist", status="done", result=result.model_dump())
+
+    # Only findings this user can see (the request session is tenant-scoped; the job's session is not).
+    ids = [f.id for f in findings]
+    finding_ids = sorted(str(i) for i in ids)
+    mode, prompt, context = payload.mode, payload.prompt or "", payload.context
+    key = "assist:" + hashlib.sha256(json.dumps([mode, prompt, finding_ids, context], sort_keys=True, default=str).encode()).hexdigest()
+    sessions = _job_sessions(db)
+
+    def run(progress) -> dict:
+        job_db = sessions()
+        try:
+            rows = job_db.query(Finding).filter(Finding.id.in_(ids)).all()
+            provider, model, content = generate_ai_assistance(mode, prompt, rows, _scan_map(job_db, rows), context, progress=progress)
+            return AIAssistResponse(mode=mode, content=content, model=model, provider=provider).model_dump()
+        finally:
+            job_db.close()
+
+    return AIJobResponse(**ai_jobs.submit(cache_key=key, actor=current_user.username, finding_id=None, analysis_type="assist", run=run))
 
 
 @router.post("/finding-recommendations", response_model=AIFindingRecommendationResponse)
@@ -237,6 +337,15 @@ def ai_finding_context(finding_id: str, db: Session = Depends(get_db), current_u
     triaged = statuses.get("false_positive", 0) + statuses.get("resolved", 0) + statuses.get("closed", 0) + statuses.get("accepted_risk", 0)
     open_targets = sorted({_target_of(f, {}, {}) for f in same if str(f.status or "open").lower() in {"open", "in_progress"}} - {"unknown"})
     meta = finding.finding_metadata or {}
+    status = ai_status()
+    ai_input = _finding_to_ai_input(finding, scan, db)
+    analyses = {}
+    for analysis_type in _RESPONSE_MODELS:
+        if analysis_type in MODEL_ONLY_ANALYSES and not status["available"]:
+            continue
+        stored = peek_cached_analysis(db, analysis_type, ai_input)
+        if stored:
+            analyses[analysis_type] = stored
     return {
         "finding": {
             "id": str(finding.id), "title": finding.title, "severity": finding.severity, "cvss": finding.cvss_score,
@@ -258,7 +367,11 @@ def ai_finding_context(finding_id: str, db: Session = Depends(get_db), current_u
             "resolved": statuses.get("resolved", 0) + statuses.get("closed", 0),
             "triaged": triaged,
         },
-        "ai": ai_status(),
+        "ai": status,
+        # Answers already stored for this finding as it is now, shown without running the model again.
+        "analyses": analyses,
+        # This user's analyses of the finding still queued or running (e.g. started before a page reload).
+        "jobs": ai_jobs.active_for(str(finding.id), current_user.username),
     }
 
 
@@ -270,16 +383,61 @@ def ai_analyse_finding(
     current_user: User = Depends(get_current_user),
 ):
     """Run one analysis on a stored finding, with input built server-side from real facts."""
-    import uuid
-
-    if analysis_type not in {"risk-score", "explain", "remediation", "false-positive", "threat-intel"}:
+    if analysis_type not in _RESPONSE_MODELS:
         raise HTTPException(status_code=404, detail="Unknown analysis type")
-    try:
-        finding = db.get(Finding, uuid.UUID(finding_id))
-    except ValueError:
-        finding = None
-    if not finding:
-        raise HTTPException(status_code=404, detail="Finding not found")
+    finding = _load_finding(db, finding_id)
     scan = db.get(Scan, finding.scan_id) if finding.scan_id else None
     return _analysis_response(db, current_user=current_user, analysis_type=analysis_type,
                               payload=_finding_to_ai_input(finding, scan, db))
+
+
+@router.post("/finding/{finding_id}/{analysis_type}/start", response_model=AIJobResponse)
+def start_finding_analysis(
+    finding_id: str,
+    analysis_type: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Like POST /ai/finding/{id}/{type}, without holding the request open while the model works.
+
+    A stored answer (or the rule-based engine, when no model is set up) comes back at once with status "done".
+    Otherwise the analysis is queued and the response carries a job id to poll with GET /ai/jobs/{job_id}."""
+    enforce_roles(current_user, "admin", "analyst", "viewer")
+    if analysis_type not in _RESPONSE_MODELS:
+        raise HTTPException(status_code=404, detail="Unknown analysis type")
+    finding = _load_finding(db, finding_id)
+    _require_offered(analysis_type)
+    scan = db.get(Scan, finding.scan_id) if finding.scan_id else None
+    payload = _finding_to_ai_input(finding, scan, db)
+    if not is_nim_configured() or peek_cached_analysis(db, analysis_type, payload):
+        envelope = _analysis_response(db, current_user=current_user, analysis_type=analysis_type, payload=payload)
+        return AIJobResponse(finding_id=str(finding.id), analysis_type=analysis_type, status="done", result=envelope.model_dump())
+
+    actor = current_user.username
+    sessions = _job_sessions(db)
+
+    def run(progress) -> dict:
+        job_db = sessions()
+        try:
+            return _run_analysis(job_db, actor=actor, analysis_type=analysis_type, payload=payload, progress=progress).model_dump()
+        finally:
+            job_db.close()
+
+    return AIJobResponse(**ai_jobs.submit(cache_key=analysis_cache_key(analysis_type, payload), actor=actor,
+                                          finding_id=str(finding.id), analysis_type=analysis_type, run=run))
+
+
+@router.get("/jobs/{job_id}", response_model=AIJobResponse)
+def read_ai_job(job_id: str, current_user: User = Depends(get_current_user)):
+    enforce_roles(current_user, "admin", "analyst", "viewer")
+    job = ai_jobs.get(job_id, current_user.username)
+    if not job:
+        raise HTTPException(status_code=404, detail="This analysis is no longer running (the server may have restarted). Start it again.")
+    return AIJobResponse(**job)
+
+
+@router.post("/warmup", response_model=AIWarmupResponse)
+def warm_up_model(current_user: User = Depends(get_current_user)):
+    """Load the local model into memory now, so the first analysis doesn't wait for it."""
+    enforce_roles(current_user, "admin", "analyst", "viewer")
+    return AIWarmupResponse(state=warm_model())

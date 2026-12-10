@@ -28,6 +28,7 @@ type AssetPayload struct {
 	DiskTotalGB      float64  `json:"disk_total_gb"`
 	DiskFreeGB       float64  `json:"disk_free_gb"`
 	IPAddresses      []string `json:"ip_addresses"`
+	PrimaryIP        string   `json:"primary_ip"` // the address used for the internet
 	MACAddresses     []string `json:"mac_addresses"`
 	Username         string   `json:"username"`
 	UserDomain       string   `json:"user_domain"`
@@ -51,6 +52,8 @@ type SoftwareItem struct {
 func CollectAssetProperties() (AssetPayload, []SoftwareItem, error) {
 	hostname, _ := os.Hostname()
 	ips, macs := getNetworkInterfaces()
+	primary := InternetIP()
+	ips = primaryFirst(ips, primary)
 	user, domain, sid := getLoggedOnUserSID()
 	osName, osVer := getOSVersionDetails()
 	mfr, model, serial, cpu, ramGB := getHardwareDetails()
@@ -70,6 +73,7 @@ func CollectAssetProperties() (AssetPayload, []SoftwareItem, error) {
 		DiskTotalGB:      diskTotal,
 		DiskFreeGB:       diskFree,
 		IPAddresses:      ips,
+		PrimaryIP:        primary,
 		MACAddresses:     macs,
 		Username:         user,
 		UserDomain:       domain,
@@ -84,9 +88,57 @@ func CollectAssetProperties() (AssetPayload, []SoftwareItem, error) {
 	return payload, softwareList, nil
 }
 
+// NetworkAddresses returns this PC's IPv4 addresses, LAN addresses first. The agent sends them at
+// enrollment: through NAT or Docker the console would otherwise record a gateway address.
+func NetworkAddresses() []string {
+	ips, _ := getNetworkInterfaces()
+	return primaryFirst(ips, InternetIP())
+}
+
+// InternetIP returns the IPv4 address this PC uses for internet traffic: the source address of its
+// best default route, as Windows picks it. Connecting a UDP socket sends no packet; it only asks the
+// routing table. It returns "" when the PC has no route to the internet.
+func InternetIP() string {
+	conn, err := net.Dial("udp4", "1.1.1.1:53")
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	addr, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok || addr.IP.IsLoopback() || addr.IP.IsUnspecified() || addr.IP.IsLinkLocalUnicast() {
+		return ""
+	}
+	return addr.IP.String()
+}
+
+// primaryFirst puts primary at the front of ips, adding it if it is missing.
+func primaryFirst(ips []string, primary string) []string {
+	if primary == "" {
+		return ips
+	}
+	out := []string{primary}
+	for _, ip := range ips {
+		if ip != primary {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// AddressSnapshot is what the service watches for changes: the internet-facing address and every
+// address, so a new default route with the same addresses (Ethernet plugged in, Wi-Fi off) counts too.
+func AddressSnapshot() []string {
+	ips, _ := getNetworkInterfaces()
+	if len(ips) == 0 {
+		return ips
+	}
+	return append([]string{"internet=" + InternetIP()}, ips...)
+}
+
+// getNetworkInterfaces never returns nil slices: the console reads JSON null as a missing list.
 func getNetworkInterfaces() ([]string, []string) {
-	var ips []string
-	var macs []string
+	ips := []string{}
+	macs := []string{}
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return ips, macs
@@ -336,16 +388,23 @@ func enumerateRegistrySoftware() []SoftwareItem {
 }
 
 func getInstalledHotfixes() []string {
-	var patches []string
-	cmd := exec.Command("wmic", "qfe", "get", "HotFixID")
-	out, err := cmd.Output()
-	if err == nil {
-		lines := strings.Split(string(out), "\n")
-		for _, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "KB") {
-				patches = append(patches, trimmed)
-			}
+	patches := []string{} // never nil: JSON null made the console reject the whole check-in
+	// wmic is gone from current Windows 11 builds, so ask CIM through PowerShell; wmic stays as the
+	// fallback for old systems without Get-CimInstance.
+	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
+		"Get-CimInstance -ClassName Win32_QuickFixEngineering | ForEach-Object { $_.HotFixID }").Output()
+	if err != nil {
+		out, err = exec.Command("wmic", "qfe", "get", "HotFixID").Output()
+	}
+	if err != nil {
+		return patches
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(string(out), "\n") {
+		id := strings.TrimSpace(line)
+		if strings.HasPrefix(id, "KB") && !seen[id] {
+			seen[id] = true
+			patches = append(patches, id)
 		}
 	}
 	return patches

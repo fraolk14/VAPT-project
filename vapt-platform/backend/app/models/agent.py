@@ -30,6 +30,10 @@ class AgentEnrollmentToken(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     token = Column(String, unique=True, nullable=False, index=True)
     created_by = Column(String, nullable=True, default="admin")
+    # A token may enroll up to max_uses PCs, so one install script can be run on many of them.
+    # use_count counts successful enrollments; is_used is set once the token is used up.
+    max_uses = Column(Integer, default=1, nullable=False)
+    use_count = Column(Integer, default=0, nullable=False)
     is_used = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=True)

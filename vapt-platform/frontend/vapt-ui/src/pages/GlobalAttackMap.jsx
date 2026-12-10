@@ -70,6 +70,43 @@ const when = (iso) => {
   return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 };
 
+// Full date and time for the attacks table (it spans a year). A day-only time is shown as that UTC day.
+const whenFull = (iso, precision) => {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return precision === "day"
+    ? d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" })
+    : d.toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+};
+
+const failReason = (err, what) => {
+  const code = err?.response?.status;
+  if (code === 401 || code === 403) return `Your session has ended. Sign in again to load ${what}.`;
+  if (code) return `The server couldn't build the ${what} (HTTP ${code}${err.response?.data?.detail ? `: ${err.response.data.detail}` : ""}).`;
+  return "Couldn't reach the VAPT server. Check your connection and try again.";
+};
+
+const ATTACK_DAYS = 365;
+const FIELD_LABEL = {
+  attack_type: "Attack type",
+  source_ip: "Source IP",
+  source_country: "Source country",
+  destination_ip: "Destination IP",
+  destination_hostname: "Destination host name",
+};
+const SOURCE_STATUS = {
+  ok: ["healthy", "Records found"],
+  no_data: ["medium", "No records"],
+  restricted: ["medium", "Restricted"],
+  unavailable: ["error", "Unreachable"],
+  not_applicable: ["down", "Cannot be used"],
+};
+
+function Unknown({ note }) {
+  return <span className="am-unknown" title={note || "Not supplied by this source"}>Unknown</span>;
+}
+
 const fmt = (n) => {
   const v = Number(n) || 0;
   if (v >= 1e9) return `${(v / 1e9).toFixed(1)}B`;
@@ -117,6 +154,8 @@ export default function GlobalAttackMap() {
   const [fullscreen, setFullscreen] = useState(false);
   const [detail, setDetail] = useState(null); // { cc, name, status, data }
   const [activity, setActivity] = useState({}); // ip -> per-source DShield activity
+  const [attacks, setAttacks] = useState(null); // { cc, name, status, data, reason }: attacks aimed at a country
+  const attacksRef = useRef(null);
 
   const load = useCallback(async () => {
     try {
@@ -231,15 +270,24 @@ export default function GlobalAttackMap() {
       const res = await api.get(`/threat-intelligence/live-map/country/${cc}`, { params: { window: windowKey } });
       setDetail((d) => (d && d.cc === cc ? { cc, name: res.data.country || name, status: "ready", data: res.data } : d));
     } catch (err) {
-      const code = err?.response?.status;
-      const reason = code === 401 || code === 403
-        ? "Your session has ended. Sign in again to load country details."
-        : code
-          ? `The server couldn't build the details (HTTP ${code}${err.response?.data?.detail ? `: ${err.response.data.detail}` : ""}).`
-          : "Couldn't reach the VAPT server. Check your connection and try again.";
+      const reason = failReason(err, "country details");
       setDetail((d) => (d && d.cc === cc ? { ...d, status: "error", reason } : d));
     }
   }, [windowKey]);
+
+  // Attacks aimed at the country (not launched from it): the console's own records and ransomware.live.
+  const loadAttacks = useCallback(async (cc, name) => {
+    setAttacks({ cc, name, status: "loading", data: null });
+    try {
+      const res = await api.get(`/threat-intelligence/live-map/country/${cc}/attacks`, { params: { days: ATTACK_DAYS, limit: 200 } });
+      setAttacks((a) => (a && a.cc === cc ? { ...a, status: "ready", data: res.data } : a));
+    } catch (err) {
+      const reason = failReason(err, "attacks list");
+      setAttacks((a) => (a && a.cc === cc ? { ...a, status: "error", reason } : a));
+    }
+  }, []);
+
+  const showAttacks = () => attacksRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
 
   // Reload the open country when the time window changes (loadDetail changes with windowKey).
   useEffect(() => {
@@ -260,13 +308,19 @@ export default function GlobalAttackMap() {
       setCountry("");
       if (polygon?.bbox) focus((polygon.bbox[1] + polygon.bbox[3]) / 2, (polygon.bbox[0] + polygon.bbox[2]) / 2);
     }
-    if (cc) loadDetail(cc, c?.country || name);
-    else setDetail({ cc: "", name, status: "nocode", data: null });
+    if (cc) {
+      loadDetail(cc, c?.country || name);
+      loadAttacks(cc, c?.country || name);
+    } else {
+      setDetail({ cc: "", name, status: "nocode", data: null });
+      setAttacks(null);
+    }
   };
 
   const closeCountry = () => {
     setCountry("");
     setDetail(null);
+    setAttacks(null);
   };
 
   const pickSource = (s) => {
@@ -487,7 +541,6 @@ export default function GlobalAttackMap() {
 
               {detail.status === "ready" && (() => {
                 const out = detail.data.outbound;
-                const inn = detail.data.inbound;
                 const maxType = Math.max(1, ...out.attack_types.map((t) => t.hits));
                 return (
                   <>
@@ -540,28 +593,24 @@ export default function GlobalAttackMap() {
                       </>
                     )}
 
-                    <h3 className="am-h3">Organisations attacked in {detail.name}</h3>
-                    {inn.victims.length ? (
-                      <>
-                        <p className="cc-muted am-sub">{inn.total} claimed by ransomware groups · {inn.scope}</p>
-                        <ul className="cc-list am-scroll am-victims">
-                          {inn.victims.map((v) => (
-                            <li key={`${v.victim}-${v.group}-${v.discovered}`}>
-                              <span className="cc-dot" style={{ background: "#f5d76e" }} />
-                              <span className="am-src">
-                                {v.url ? <a className="ti-name" href={v.url} target="_blank" rel="noreferrer">{v.victim}</a> : <strong>{v.victim}</strong>}
-                                <span className="cc-muted">{[v.sector, v.website].filter(Boolean).join(" · ") || "Sector not published"}</span>
-                                <span className="am-chips"><span className="am-chip am-chip--group">Ransomware: {v.group}</span><span className="cc-muted am-sub">claimed {when(v.discovered)}</span></span>
-                              </span>
-                            </li>
-                          ))}
-                        </ul>
-                      </>
-                    ) : <p className="cc-muted am-sub">No organisations in {detail.name} have been claimed by ransomware groups in the last 12 months.</p>}
-                    <p className="am-note am-note--tight">{inn.note} Source: ransomware.live.</p>
                   </>
                 );
               })()}
+
+              {attacks && attacks.cc === detail.cc && (
+                <>
+                  <h3 className="am-h3">Attacks aimed at {detail.name}</h3>
+                  <p className="cc-muted am-sub">
+                    {attacks.status === "loading" && "Collecting records…"}
+                    {attacks.status === "error" && attacks.reason}
+                    {attacks.status === "ready" && (attacks.data.total
+                      ? `${attacks.data.total} record${attacks.data.total === 1 ? "" : "s"} from real sources in the last 12 months.`
+                      : "None recorded by any connected source in the last 12 months.")}
+                    {" "}
+                    <button type="button" className="am-linkbtn ti-name" onClick={showAttacks}>Open the table ↓</button>
+                  </p>
+                </>
+              )}
             </section>
           )}
 
@@ -644,6 +693,120 @@ export default function GlobalAttackMap() {
           </section>
         </aside>
       </div>
+
+      {attacks && (
+        <section ref={attacksRef} className="cc-panel am-inbound" aria-label={`Attacks aimed at ${attacks.name}`}>
+          <header className="cc-panel__head">
+            <h2>Attacks aimed at {attacks.name}<span className="cc-muted am-cc"> {attacks.cc}</span></h2>
+            <div className="am-head-actions">
+              <span className="cc-muted">last 12 months · newest first</span>
+              <button type="button" className="cc-icon" aria-label="Close attacks table" onClick={() => setAttacks(null)}>×</button>
+            </div>
+          </header>
+
+          {attacks.status === "loading" && <p className="cc-muted am-sub">Collecting attacks aimed at {attacks.name} from this console&apos;s own records and ransomware.live…</p>}
+          {attacks.status === "error" && (
+            <p className="cc-empty">
+              {attacks.reason}{" "}
+              <button type="button" className="am-linkbtn ti-name" onClick={() => loadAttacks(attacks.cc, attacks.name)}>Retry</button>
+            </p>
+          )}
+
+          {attacks.status === "ready" && (() => {
+            const d = attacks.data;
+            const notes = d.field_notes || {};
+            const unknown = (field) => <Unknown note={notes[field]?.note} />;
+            return (
+              <>
+                {d.attacks.length ? (
+                  <div className="so-table-wrap">
+                    <table className="so-table am-attacks">
+                      <thead>
+                        <tr>
+                          <th scope="col">Time</th>
+                          <th scope="col">Attack type</th>
+                          <th scope="col">Source country</th>
+                          <th scope="col">Source IP</th>
+                          <th scope="col">Destination IP</th>
+                          <th scope="col">Destination host name</th>
+                          <th scope="col">Data source</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {d.attacks.map((r, i) => (
+                          <tr key={`${r.data_source}-${r.time}-${r.source_ip}-${r.destination_name}-${i}`}>
+                            <td className="am-nowrap">
+                              {r.time ? whenFull(r.time, r.time_precision) : unknown("time")}
+                              {r.reported_at && r.reported_at !== r.time && <div className="so-sub">claimed {whenFull(r.reported_at)}</div>}
+                            </td>
+                            <td>
+                              {r.attack_type || unknown("attack_type")}
+                              {r.severity && <div className="so-sub">severity {r.severity}</div>}
+                            </td>
+                            <td>{r.source_country ? `${r.source_country}${r.source_cc ? ` (${r.source_cc})` : ""}` : unknown("source_country")}</td>
+                            <td className="cc-mono">{r.source_ip || unknown("source_ip")}</td>
+                            <td>
+                              <span className="cc-mono">{r.destination_ip || unknown("destination_ip")}</span>
+                              {r.destination_basis && <div className="so-sub">{r.destination_basis}</div>}
+                            </td>
+                            <td>
+                              {r.destination_hostname || unknown("destination_hostname")}
+                              {r.destination_name && <div className="so-sub">{r.destination_name}</div>}
+                            </td>
+                            <td>
+                              {r.data_source_label}
+                              {r.reference && <div className="so-sub"><a className="ti-name" href={r.reference} target="_blank" rel="noreferrer">View record</a></div>}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="cc-empty">
+                    No attacks aimed at {attacks.name} were recorded by any connected source in the last 12 months. Nothing is
+                    filled in with sample data; what each source can provide is listed below.
+                  </p>
+                )}
+                {d.total > d.attacks.length && <p className="cc-muted am-sub">Showing the newest {d.attacks.length} of {d.total}.</p>}
+
+                {Object.keys(notes).length > 0 && (
+                  <>
+                    <h3 className="am-h3">Why some fields are unknown</h3>
+                    <ul className="cc-list am-notes">
+                      {Object.entries(notes).map(([field, n]) => (
+                        <li key={field}>
+                          <span className="am-src">
+                            <strong>{FIELD_LABEL[field] || field}: unknown in {n.missing} row{n.missing === 1 ? "" : "s"}</strong>
+                            <span className="cc-muted">{n.sources.join(", ")}. {n.note}</span>
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+
+                <h3 className="am-h3">Sources</h3>
+                <ul className="cc-list am-notes">
+                  {d.sources.map((s) => {
+                    const [dot, label] = SOURCE_STATUS[s.status] || ["down", s.status];
+                    return (
+                      <li key={s.key} className="am-feed">
+                        <span className={`cc-dot cc-dot--${dot}`} />
+                        <span>
+                          <strong>{s.name}</strong>
+                          <span className="cc-muted am-feed__detail">{label}{s.rows ? ` · ${s.rows} row${s.rows === 1 ? "" : "s"}` : ""}. {s.note}</span>
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+                <p className="am-note am-note--tight">{d.note}</p>
+              </>
+            );
+          })()}
+        </section>
+      )}
     </div>
   );
 }

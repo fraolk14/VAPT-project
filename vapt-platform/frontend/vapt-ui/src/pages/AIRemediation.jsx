@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import api from "../api/client";
@@ -28,9 +28,47 @@ const pct = (v) => (v == null ? "—" : `${(v * 100).toFixed(v < 0.1 ? 1 : 0)}%`
 const fmtDate = (iso) => (iso ? new Date(iso).toLocaleDateString([], { day: "2-digit", month: "short", year: "numeric" }) : "—");
 const errText = (err, fallback) => (err?.response?.data?.detail ? String(err.response.data.detail) : fallback);
 
+// AI answers run as background jobs on the server (a CPU-only model can take minutes); the page polls them.
+const POLL_MS = 1500;
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const isFinished = (job) => job?.status === "done" || job?.status === "error";
+
+async function waitForJob(jobId, onUpdate, isAlive) {
+  let misses = 0;
+  while (isAlive()) {
+    await sleep(POLL_MS);
+    if (!isAlive()) return null;
+    try {
+      const { data } = await api.get(`/ai/jobs/${jobId}`);
+      misses = 0;
+      if (isFinished(data)) return data;
+      onUpdate(data);
+    } catch (err) {
+      // The server answered (e.g. 404 after a restart): stop. A network blip: try a few more times.
+      if (err?.response || ++misses >= 4) return { status: "error", error: errText(err, "Lost track of the analysis. Try again.") };
+    }
+  }
+  return null;
+}
+
+function jobText(job) {
+  const secs = `${Math.round(job.elapsed_seconds || 0)} s`;
+  if (job.status === "queued") {
+    return job.ahead ? `Waiting for the AI model: ${job.ahead} ${job.ahead === 1 ? "analysis" : "analyses"} ahead · ${secs}` : `Starting · ${secs}`;
+  }
+  if (job.phase === "loading") return `Loading the AI model into memory (it was idle) · ${secs}`;
+  if (job.phase === "writing") return `Writing the answer · ${job.tokens} tokens so far · ${secs}`;
+  return `The AI model is reading the finding · ${secs}`;
+}
+
+function JobProgress({ label, job }) {
+  return <p className="so-sub ai-progress" role="status">{label ? `${label}: ` : ""}{jobText(job)}</p>;
+}
+
 function AnalysisResult({ type, result }) {
   const d = result.data || {};
-  const tag = result.provider === "local-fallback" ? "Rule-based" : `${result.provider} · ${result.model}${result.cached ? " · cached" : ""}`;
+  const took = result.took != null && !result.cached ? ` · answered in ${Math.round(result.took)} s` : "";
+  const tag = result.provider === "local-fallback" ? "Rule-based" : `${result.provider} · ${result.model}${result.cached ? " · stored answer" : took}`;
   return (
     <div className="ai-result">
       <p className="ai-result__tag">{tag}</p>
@@ -65,25 +103,60 @@ export function Workspace({ findingId, aiReady }) {
   const [ctx, setCtx] = useState(null);
   const [error, setError] = useState("");
   const [results, setResults] = useState({});
-  const [busy, setBusy] = useState("");
+  const [jobs, setJobs] = useState({}); // analysis type -> job still queued or running
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+
+  const finish = useCallback((type, job) => {
+    setJobs((prev) => {
+      const next = { ...prev };
+      delete next[type];
+      return next;
+    });
+    setResults((prev) => ({
+      ...prev,
+      [type]: job.status === "done" ? { ok: true, ...job.result, took: job.elapsed_seconds } : { ok: false, error: job.error || "The analysis failed." },
+    }));
+  }, []);
+
+  const follow = useCallback(async (type, jobId) => {
+    const job = await waitForJob(jobId, (update) => setJobs((prev) => ({ ...prev, [type]: update })), () => alive.current);
+    if (job && alive.current) finish(type, job);
+  }, [finish]);
 
   useEffect(() => {
     let live = true;
     api.get(`/ai/finding-context/${findingId}`)
-      .then((r) => { if (live) { setCtx(r.data); setError(""); setResults({}); } })
+      .then((r) => {
+        if (!live) return;
+        setCtx(r.data);
+        setError("");
+        // Answers already stored for this finding show at once; analyses still running are picked up again.
+        setResults(Object.fromEntries(Object.entries(r.data.analyses || {}).map(([type, env]) => [type, { ok: true, ...env }])));
+        setJobs(r.data.jobs || {});
+        Object.entries(r.data.jobs || {}).forEach(([type, job]) => follow(type, job.job_id));
+      })
       .catch((err) => { if (live) setError(errText(err, "Couldn't load this finding.")); });
     return () => { live = false; };
-  }, [findingId]);
+  }, [findingId, follow]);
 
   const run = async (type) => {
-    setBusy(type);
+    setJobs((prev) => ({ ...prev, [type]: { status: "queued", phase: "queued", elapsed_seconds: 0, tokens: 0 } }));
     try {
-      const r = await api.post(`/ai/finding/${findingId}/${type}`);
-      setResults((prev) => ({ ...prev, [type]: { ok: true, ...r.data } }));
+      const { data } = await api.post(`/ai/finding/${findingId}/${type}/start`);
+      if (!alive.current) return;
+      if (isFinished(data)) {
+        finish(type, data);
+      } else {
+        setJobs((prev) => ({ ...prev, [type]: data }));
+        follow(type, data.job_id);
+      }
     } catch (err) {
-      setResults((prev) => ({ ...prev, [type]: { ok: false, error: errText(err, "The analysis failed.") } }));
-    } finally {
-      setBusy("");
+      if (alive.current) finish(type, { status: "error", error: errText(err, "The analysis failed.") });
     }
   };
 
@@ -149,12 +222,12 @@ export function Workspace({ findingId, aiReady }) {
         <h3>{aiReady ? "AI analysis" : "Analysis"}</h3>
         <div className="op-row">
           {ANALYSES.filter((a) => a.always || aiReady).map((a) => (
-            <button key={a.key} type="button" className="cc-btn" disabled={busy === a.key} onClick={() => run(a.key)}>
-              {busy === a.key ? "Working…" : aiReady ? a.label : `${a.label} (rule-based)`}
+            <button key={a.key} type="button" className="cc-btn" disabled={Boolean(jobs[a.key])} onClick={() => run(a.key)}>
+              {jobs[a.key] ? "Working…" : aiReady ? a.label : `${a.label} (rule-based)`}
             </button>
           ))}
         </div>
-        {busy && aiReady ? <p className="so-sub" role="status">The local model is thinking. On a CPU-only server this takes 30–90 seconds.</p> : null}
+        {ANALYSES.map((a) => (jobs[a.key] ? <JobProgress key={a.key} label={a.label} job={jobs[a.key]} /> : null))}
         {ANALYSES.map((a) => results[a.key] ? (
           <div key={a.key} className="ai-out">
             <h4>{a.label}</h4>
@@ -184,11 +257,41 @@ export default function AIRemediation({ findings = [] }) {
   const [severity, setSeverity] = useState("urgent");
   const [picked, setPicked] = useState([]);
   const [plan, setPlan] = useState(null);
-  const [planBusy, setPlanBusy] = useState(false);
+  const [planJob, setPlanJob] = useState(null);
+  const [model, setModel] = useState(""); // loaded | loading | unavailable | not_needed
+  const alive = useRef(true);
 
   useEffect(() => {
+    alive.current = true;
     api.get("/ai/status").then((r) => setAi(r.data)).catch(() => setAi(null));
+    return () => { alive.current = false; };
   }, []);
+
+  // Load the local model while the user reads the queue, instead of on the first click (20 s to a few
+  // minutes on a CPU-only server). Ollama unloads it after 10 idle minutes, so this repeats when the tab
+  // comes back into view, and is checked again while it loads.
+  useEffect(() => {
+    if (!ai?.available) return undefined;
+    let timer = null;
+    let last = 0;
+    const warm = (force) => {
+      if (!force && Date.now() - last < 4 * 60 * 1000) return;
+      last = Date.now();
+      api.post("/ai/warmup").then((r) => {
+        if (!alive.current) return;
+        setModel(r.data.state);
+        clearTimeout(timer);
+        if (r.data.state === "loading") timer = setTimeout(() => warm(true), 10000);
+      }).catch(() => {});
+    };
+    const onVisible = () => { if (document.visibilityState === "visible") warm(false); };
+    warm(true);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [ai?.available]);
 
   const queue = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -209,14 +312,21 @@ export default function AIRemediation({ findings = [] }) {
   const aiReady = Boolean(ai?.available);
 
   const buildPlan = async () => {
-    setPlanBusy(true);
+    setPlan(null);
+    setPlanJob({ status: "queued", phase: "queued", elapsed_seconds: 0, tokens: 0 });
     try {
-      const r = await api.post("/ai/assist", { mode: "remediation-plan", prompt: "Group these findings into an ordered remediation plan.", finding_ids: picked });
-      setPlan(r.data);
+      const r = await api.post("/ai/assist/start", { mode: "remediation-plan", prompt: "Group these findings into an ordered remediation plan.", finding_ids: picked });
+      let job = r.data;
+      if (!isFinished(job)) {
+        setPlanJob(job);
+        job = await waitForJob(job.job_id, setPlanJob, () => alive.current);
+      }
+      if (!job || !alive.current) return;
+      setPlan(job.status === "done" ? { ...job.result, took: job.elapsed_seconds } : { error: job.error || "Couldn't build the plan." });
     } catch (err) {
-      setPlan({ error: errText(err, "Couldn't build the plan.") });
+      if (alive.current) setPlan({ error: errText(err, "Couldn't build the plan.") });
     } finally {
-      setPlanBusy(false);
+      if (alive.current) setPlanJob(null);
     }
   };
 
@@ -228,7 +338,11 @@ export default function AIRemediation({ findings = [] }) {
           <h1>AI Remediation</h1>
         </div>
         <div className="cc-top__tools">
-          {ai ? <span className={`op-status op-status--${aiReady ? "ok" : "warn"}`}>{aiReady ? `Model: ${ai.model}` : "No AI model configured"}</span> : null}
+          {ai ? (
+            <span className={`op-status op-status--${aiReady ? "ok" : "warn"}`}>
+              {aiReady ? `Model: ${ai.model}${model === "loading" ? " · loading into memory" : model === "loaded" ? " · ready" : ""}` : "No AI model configured"}
+            </span>
+          ) : null}
         </div>
       </header>
 
@@ -263,8 +377,9 @@ export default function AIRemediation({ findings = [] }) {
           </ul>
           <div className="ai-plan-bar">
             <span className="so-sub">{picked.length} selected (max 12)</span>
-            <button type="button" className="cc-btn cc-btn--primary" disabled={!picked.length || planBusy} onClick={buildPlan}>{planBusy ? "Building…" : "Build remediation plan"}</button>
+            <button type="button" className="cc-btn cc-btn--primary" disabled={!picked.length || Boolean(planJob)} onClick={buildPlan}>{planJob ? "Building…" : "Build remediation plan"}</button>
           </div>
+          {planJob ? <JobProgress label="Plan" job={planJob} /> : null}
         </section>
 
         <section className="cc-panel ai-main" aria-label="Fix workspace">
@@ -283,7 +398,7 @@ export default function AIRemediation({ findings = [] }) {
           </header>
           {plan.error ? <p className="so-error">{plan.error}</p> : (
             <>
-              <p className="ai-result__tag">{plan.provider === "local-fallback" ? "Rule-based: compiled from scanner guidance" : `${plan.provider} · ${plan.model}`}</p>
+              <p className="ai-result__tag">{plan.provider === "local-fallback" ? "Rule-based: compiled from scanner guidance" : `${plan.provider} · ${plan.model}${plan.took ? ` · answered in ${Math.round(plan.took)} s` : ""}`}</p>
               <pre className="ai-plan">{plan.content}</pre>
             </>
           )}

@@ -62,6 +62,41 @@
   background: rgba(92, 225, 255, 0.06);
 }
 
+.ag-uses {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: #b9cbe0;
+}
+
+.ag-uses input {
+  width: 88px;
+}
+
+.ag-uses-left {
+  font-size: 13px;
+  font-weight: 600;
+  color: #3ddc97;
+}
+
+.ag-uses-left--done {
+  color: #ff6b6b;
+}
+
+.ag-warn {
+  align-items: flex-start;
+  border-color: rgba(245, 215, 110, 0.6);
+  background: rgba(245, 215, 110, 0.08);
+  color: #f5e6b0;
+  line-height: 1.5;
+}
+
+.ag-warn code {
+  color: #ffffff;
+  word-break: break-all;
+}
+
 .ag-token code {
   flex: 1 1 100%;
   font-size: 14px;

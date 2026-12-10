@@ -6,7 +6,9 @@ from app.models.asset import Asset
 from app.models.finding import Finding
 from app.models.operations import MonitoringEvent, SecurityIncident
 from app.models.scan import Scan
+from app.models.user import User
 from app.schemas.threat_intelligence import AttackMapResponse, ThreatIntelFeedResponse, ThreatIntelSummary
+from app.services.security import get_current_user
 from app.services.threat_intelligence import (
     build_external_event_feed,
     build_attack_map_data,
@@ -144,6 +146,31 @@ def live_threat_map_country(cc: str, window: str = Query(default="7d", pattern="
     if not (len(cc) == 2 and cc.isalpha()):
         raise HTTPException(status_code=400, detail="Use a two-letter country code, e.g. US.")
     return country_detail(cc, window)
+
+
+@router.get("/live-map/country/{cc}/attacks")
+def live_threat_map_country_attacks(
+    cc: str,
+    days: int = Query(default=365, ge=1, le=365),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Attacks aimed at one country (ISO 3166-1 alpha-2), newest first: attack type, source IP and
+    country, destination IP and host name, time and data source. Real records only: IDS / firewall
+    events sent to this console, failed sign-ins to it and ransomware.live claims. A field no source
+    supplies is left empty, and `field_notes` / `sources` say why and what could fill it."""
+    from fastapi import HTTPException
+
+    from app.services.country_attacks import country_attacks
+    from app.services.security import effective_role
+    from app.services.tenancy import is_platform_user
+
+    if not (len(cc) == 2 and cc.isascii() and cc.isalpha()):
+        raise HTTPException(status_code=400, detail="Use a two-letter country code, e.g. ET.")
+    # Monitoring events and the audit log are the operator's data, for its analysts and admins only.
+    first_party = is_platform_user(current_user) and effective_role(current_user) in {"admin", "analyst"}
+    return country_attacks(db, cc, days=days, limit=limit, first_party=first_party)
 
 
 @router.get("/live-map/source/{ip}")

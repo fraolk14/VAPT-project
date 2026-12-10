@@ -1,6 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.database import get_db
 from app.models.finding import AuditLog
@@ -153,6 +154,43 @@ def ingest_monitoring_event(
     db.commit()
     db.refresh(event)
     return process_monitoring_event(db, event)
+
+
+@router.post("/monitoring/alerts")
+async def ingest_monitoring_alerts(
+    request: Request,
+    sensor: str | None = Query(default=None, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Bulk IDS / firewall alerts from a log forwarder: Suricata EVE alerts, pfSense filterlog lines or
+    generic JSON alerts, as a JSON array, one object, {"alerts": [...]} or newline-delimited JSON
+    (gzip allowed). Stored for the attack map; unlike /monitoring/events they open no incident and
+    queue no scan. Use an analyst-scoped API key (X-API-Key). See docs/operations.md."""
+    from app.services import alert_ingest
+
+    enforce_roles(current_user, "admin", "analyst")
+    try:
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > alert_ingest.MAX_BODY_BYTES:
+            raise alert_ingest.IngestError(413, f"The body is larger than {alert_ingest.MAX_BODY_BYTES} bytes. Send smaller batches.")
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > alert_ingest.MAX_BODY_BYTES:
+                raise alert_ingest.IngestError(413, f"The body is larger than {alert_ingest.MAX_BODY_BYTES} bytes. Send smaller batches.")
+            chunks.append(chunk)
+        body = alert_ingest.decode_body(b"".join(chunks), request.headers.get("content-encoding", ""))
+        records, body_sensor = alert_ingest.parse_records(body)
+        key_id = getattr(current_user, "api_key_id", None)
+
+        def _store() -> dict:  # database work off the event loop
+            caller = f"apikey:{key_id}" if key_id else f"user:{current_user.id}"
+            return alert_ingest.ingest(db, records, caller=caller, sensor=sensor or body_sensor)
+
+        return await run_in_threadpool(_store)
+    except alert_ingest.IngestError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail, headers=exc.headers or None) from exc
 
 
 @router.get("/incidents", response_model=list[SecurityIncidentResponse])

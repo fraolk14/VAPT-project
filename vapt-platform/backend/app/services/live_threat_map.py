@@ -327,6 +327,12 @@ def _rebuild_in_background() -> None:
 RANSOMWARE_LIVE = os.getenv("RANSOMWARE_LIVE_API", "https://api.ransomware.live/v2")
 _victim_cache: dict[str, tuple[float, list[dict]]] = {}
 _victims_refreshing: set[str] = set()
+# ransomware.live answers about one request a minute per path (HTTP 429 after that), so each path is
+# downloaded by one caller at a time, and not asked again for a minute after a failed download.
+VICTIM_RETRY_SECONDS = 60
+_victim_failed: dict[str, float] = {}
+_victim_locks: dict[str, threading.Lock] = {}
+_victim_locks_guard = threading.Lock()
 
 
 def _victim(row: dict) -> dict:
@@ -346,18 +352,31 @@ def _fetch_victims(path: str, ttl: int, timeout: int) -> list[dict]:
     cached = _victim_cache.get(path)
     if cached and time.time() - cached[0] < ttl:
         return cached[1]
-    if cached and path not in _victims_refreshing:  # serve what we have; refresh without blocking the page
-        _victims_refreshing.add(path)
+    if cached:  # serve what we have; refresh without blocking the page
+        if path not in _victims_refreshing:
+            _victims_refreshing.add(path)
 
-        def _refresh() -> None:
-            try:
-                _download_victims(path, timeout, None)
-            finally:
-                _victims_refreshing.discard(path)
+            def _refresh() -> None:
+                try:
+                    with _victim_lock(path):
+                        _download_victims(path, timeout, None)
+                finally:
+                    _victims_refreshing.discard(path)
 
-        threading.Thread(target=_refresh, daemon=True).start()
+            threading.Thread(target=_refresh, daemon=True).start()
         return cached[1]
-    return _download_victims(path, timeout, cached)
+    with _victim_lock(path):  # a caller arriving during the first download waits for it instead of asking again
+        cached = _victim_cache.get(path)
+        if cached:
+            return cached[1]
+        if time.time() - _victim_failed.get(path, 0.0) < VICTIM_RETRY_SECONDS:
+            return []
+        return _download_victims(path, timeout, None)
+
+
+def _victim_lock(path: str) -> threading.Lock:
+    with _victim_locks_guard:
+        return _victim_locks.setdefault(path, threading.Lock())
 
 
 def _download_victims(path: str, timeout: int, cached: tuple[float, list[dict]] | None) -> list[dict]:
@@ -366,10 +385,12 @@ def _download_victims(path: str, timeout: int, cached: tuple[float, list[dict]] 
         r.raise_for_status()
         rows = [_victim(x) for x in r.json() if isinstance(x, dict) and x.get("victim")]
         _victim_cache[path] = (time.time(), rows)
+        _victim_failed.pop(path, None)
         _status("ransomware_live", True, len(rows) if path == "recentvictims" else _feed_status.get("ransomware_live", {}).get("count", 0),
                 "ransomware.live — organisations claimed by ransomware groups on their leak sites")
         return rows
     except Exception as exc:
+        _victim_failed[path] = time.time()
         _status("ransomware_live", False, 0, str(exc)[:160])
         return cached[1] if cached else []
 

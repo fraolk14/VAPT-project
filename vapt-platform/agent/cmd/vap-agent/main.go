@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"vap-agent/internal/client"
+	"vap-agent/internal/collector"
 )
 
 const serviceName = "VAPAgent"
@@ -29,26 +30,36 @@ func (m *vapService) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 
 	log.Println("VAP Agent Windows Service started.")
 
-	cfg, _ := client.LoadConfigFromRegistry()
-	agentClient := client.NewAgentClient(cfg)
-
-	// Perform initial checkin upon service startup
-	if err := agentClient.PerformCheckin(); err != nil {
-		log.Printf("Initial checkin warning: %v\n", err)
+	// The console keeps the address from the last check-in, so a new DHCP lease, another Wi-Fi
+	// network or a VPN is reported straight away rather than at the next 4-hourly check-in.
+	watch := &client.AddressWatch{}
+	checkin := func(reason string) {
+		addrs := collector.AddressSnapshot()
+		cfg, _ := client.LoadConfigFromRegistry()
+		err := client.NewAgentClient(cfg).PerformCheckin()
+		if err != nil {
+			log.Printf("%s checkin error: %v\n", reason, err)
+		}
+		watch.CheckedIn(addrs, err == nil, time.Now())
 	}
+
+	checkin("Initial")
 
 	ticker := time.NewTicker(4 * time.Hour)
 	defer ticker.Stop()
+	addressTicker := time.NewTicker(client.AddressPollInterval)
+	defer addressTicker.Stop()
 
 loop:
 	for {
 		select {
 		case <-ticker.C:
 			log.Println("Executing periodic VAP Agent checkin...")
-			cfg, _ = client.LoadConfigFromRegistry()
-			agentClient = client.NewAgentClient(cfg)
-			if err := agentClient.PerformCheckin(); err != nil {
-				log.Printf("Checkin error: %v\n", err)
+			checkin("Periodic")
+		case <-addressTicker.C:
+			if addrs := collector.AddressSnapshot(); watch.Changed(addrs, time.Now()) {
+				log.Printf("Network addresses changed to %v; checking in now.\n", addrs)
+				checkin("Address-change")
 			}
 		case c := <-r:
 			switch c.Cmd {
@@ -88,10 +99,17 @@ func main() {
 				pin = client.ReadTLSPinFromRegistry() // written by the GPO/Intune install script
 			}
 			cfg := client.Config{BackendURL: *url, TLSPinSHA256: pin}
+			if strings.HasPrefix(strings.ToLower(*url), "http://") {
+				log.Println("Warning: the console address uses plain HTTP; the agent key will travel unencrypted. Use the https:// address.")
+			}
 			cli := client.NewAgentClient(cfg)
 			if err := cli.Enroll(*token, *url); err != nil {
 				log.Fatalf("Enrollment failed: %v", err)
 			}
+			return
+
+		case "version", "--version", "-v":
+			fmt.Print(client.VersionText())
 			return
 
 		case "install":
@@ -148,14 +166,16 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println("VAP Windows Endpoint Agent v1.0.0")
+	fmt.Println("VAP Windows Endpoint Agent")
 	fmt.Println("Usage:")
-	fmt.Println("  vap-agent.exe enroll --url <BACKEND_URL> --token <ENROLLMENT_TOKEN>")
+	fmt.Println("  vap-agent.exe enroll --url <CONSOLE_URL> --token <ENROLLMENT_TOKEN> [--cert-sha256 <FINGERPRINT>]")
+	fmt.Println("                           # the console's Agents page shows this command filled in")
 	fmt.Println("  vap-agent.exe install    # Install Windows Service")
 	fmt.Println("  vap-agent.exe start      # Start Windows Service")
 	fmt.Println("  vap-agent.exe stop       # Stop Windows Service")
 	fmt.Println("  vap-agent.exe uninstall  # Uninstall Windows Service")
 	fmt.Println("  vap-agent.exe run        # Perform one-time checkin in foreground")
+	fmt.Println("  vap-agent.exe version    # Show this build's features and source commit")
 }
 
 func runService() {

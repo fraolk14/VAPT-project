@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -17,6 +18,24 @@ func normalizePin(pin string) string {
 	pin = strings.ReplaceAll(pin, ":", "")
 	pin = strings.ReplaceAll(pin, " ", "")
 	return pin
+}
+
+// certificateHint turns a certificate failure into what to do about it, or "" for other errors.
+func certificateHint(err error, pin string) string {
+	var unknown x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var verify *tls.CertificateVerificationError
+	if !(errors.As(err, &unknown) || errors.As(err, &hostname) || errors.As(err, &invalid) || errors.As(err, &verify)) {
+		return ""
+	}
+	if normalizePin(pin) != "" {
+		return "\n\nThe console's certificate is not the pinned one (--cert-sha256 or the TLSPinSHA256 registry value)." +
+			" If the console's certificate was renewed, copy the current fingerprint from the console's Agents page."
+	}
+	return "\n\nThis PC does not trust the console's TLS certificate (it is self-signed or from an internal CA)." +
+		" Use the enrollment command from the console's Agents page, which includes --cert-sha256," +
+		" or install with the console's install-agent.ps1, which pins the certificate for you."
 }
 
 // newHTTPClient returns a client that verifies the server normally, and, when a pin is set, also

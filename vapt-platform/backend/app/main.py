@@ -1,6 +1,9 @@
+import logging
 import os
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
@@ -51,6 +54,16 @@ app = FastAPI(
     redoc_url="/redoc" if ENABLE_API_DOCS else None,
     openapi_url="/openapi.json" if ENABLE_API_DOCS else None,
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def log_rejected_agent_requests(request: Request, exc: RequestValidationError):
+    """Agents run unattended, so say in the API log why one was turned away (field names, no values)."""
+    if request.url.path.startswith("/agent/"):
+        problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
+        source = request.client.host if request.client else "?"
+        logging.getLogger("vapt.agent").warning("Rejected %s %s from %s: %s", request.method, request.url.path, source, problems)
+    return await request_validation_exception_handler(request, exc)
 
 
 def _cors_origins() -> list[str]:

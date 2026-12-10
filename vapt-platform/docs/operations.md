@@ -122,6 +122,103 @@ Delta reports compare two scans of the same target: Reports, then Delta. The bas
 previous completed scan, or one you pick. The report lists new findings, fixed findings, findings
 still open and severity changes, as JSON, CSV or PDF.
 
+## IDS and firewall alerts (attack map)
+
+The attack map's **Attacks aimed at <country>** table (click a country) lists real attacks on your
+own addresses only when a sensor on your network reports them. Send Suricata alerts and pfSense
+firewall blocks to:
+
+```
+POST https://<console>/api/operations/monitoring/alerts[?sensor=<name>]
+X-API-Key: vapt_...
+```
+
+**Key.** Use an API key with the `analyst` scope. As an administrator, create one with
+`POST /api/platform/api-keys` and the body `{"name": "pfsense forwarder", "role_scope": "analyst"}`.
+The secret is shown once. The key can send alerts and read data. It cannot manage accounts or keys.
+
+**What the body can be.** A JSON array, one JSON object, `{"sensor": "...", "alerts": [...]}`, or
+one JSON object per line (NDJSON). It may be gzip-compressed (`Content-Encoding: gzip`). Each item
+is one of these:
+
+- A **Suricata EVE** record. Only `event_type` `alert` (or `drop` with an alert) is kept. Flow,
+  DNS and other records are skipped. The record is stored as sent, without the raw packet and
+  payload bytes. Its `timestamp` becomes the alert time, and its `host` becomes the sensor name.
+  An EVE record inside a syslog `message` is also read.
+- A **pfSense filterlog** entry: the raw syslog line, or a record whose `message` is the CSV
+  (`appname`/`program`/`ident` = `filterlog`). Only blocked inbound packets from public addresses
+  are kept. Passed packets, outbound blocks and blocks of local clients are skipped. Repeats of the
+  same connection in one batch become one row with a count.
+- Any **other JSON alert** with a source IP (`src_ip`/`source_ip`/`srcip`), a destination
+  (`dest_ip`/`destination_ip`/`dstip`, or a host name) and a `signature` or `attack_type`.
+
+The reply counts what was stored, merged, dropped as a duplicate (the same record within an hour,
+such as a forwarder retry) and skipped, with the reason for each skip.
+
+**What happens to them.** Ingested alerts open no incident and queue no scan; an IDS produces far
+too many for that. Use `POST /api/operations/monitoring/events` for single events that should
+trigger event rules. The attack table places each alert by its destination: a public address by
+geolocation, a private one in this console's own country. Alerts from your network out to the
+internet, such as a malware call-home, are not counted as attacks on the internet address's country.
+
+**Limits** (environment variables, per API process):
+
+| Variable | Default | |
+|---|---|---|
+| `ALERT_INGEST_MAX_BYTES` | 10485760 | Request body, also after decompression (413 above it) |
+| `ALERT_INGEST_MAX_RECORDS` | 5000 | Alerts per request (413) |
+| `ALERT_INGEST_RECORDS_PER_MINUTE` | 30000 | Per API key or user (429 with `Retry-After`) |
+| `ALERT_RETENTION_DAYS` | 365 | Older ingested alerts are deleted (hourly) |
+| `ALERT_MAX_ROWS` | 1000000 | The oldest ingested alerts beyond this are deleted (hourly) |
+
+An API key may also make at most `API_KEY_RATE_LIMIT_PER_MINUTE` (120) requests a minute, and each
+request writes one audit-log entry. Batch for about a minute rather than sending every alert.
+
+**Forwarding with Vector** (any Linux host or container that can reach the console):
+
+```toml
+# pfSense: Status > System Logs > Settings > Remote Logging: send firewall events to <vector-host>:5514.
+# With the Suricata package, set its EVE output to syslog so alerts travel the same way.
+[sources.pfsense]
+type = "syslog"
+address = "0.0.0.0:5514"
+mode = "udp"
+
+# A Suricata sensor on Linux instead: read eve.json directly.
+# [sources.suricata]
+# type = "file"
+# include = ["/var/log/suricata/eve.json"]
+
+[sinks.vap_console]
+type = "http"
+inputs = ["pfsense"]   # the console reads filterlog CSV and EVE JSON inside syslog messages itself
+uri = "https://<console>/api/operations/monitoring/alerts?sensor=pfsense"
+method = "post"
+compression = "gzip"
+encoding.codec = "json"
+framing.method = "newline_delimited"
+batch.timeout_secs = 60
+batch.max_events = 5000
+request.headers.X-API-Key = "vapt_..."
+tls.ca_file = "/etc/vector/vap-console.crt"   # the console's certificate, if it is self-signed
+```
+
+Fluent Bit works too: a `syslog` input and an `http` output with `Format json_lines`, the
+`X-API-Key` header and the same URI.
+
+**Format example.** The addresses are reserved documentation addresses, not data. The console
+skips any alert that uses one, so posting this example stores nothing:
+
+```json
+[
+  {"timestamp": "2026-12-09T10:15:42.123456+0300", "event_type": "alert", "host": "pfsense-ids",
+   "src_ip": "198.51.100.23", "src_port": 51234, "dest_ip": "203.0.113.10", "dest_port": 1433, "proto": "TCP",
+   "alert": {"signature_id": 2010935, "signature": "ET SCAN Suspicious inbound to MSSQL port 1433",
+             "category": "Potentially Bad Traffic", "severity": 2}},
+  "<134>Dec  9 10:16:01 pfSense filterlog[4321]: 5,,,1000000103,igb0,match,block,in,4,0x0,,242,54321,0,none,6,tcp,40,198.51.100.23,203.0.113.10,49865,22,0,S,1234567,,1025,,"
+]
+```
+
 ## Organisations (multi-tenancy)
 
 The installation's own organisation (`default`) is the platform operator. Its users see every
