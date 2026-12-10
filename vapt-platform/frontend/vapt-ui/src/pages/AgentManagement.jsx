@@ -9,6 +9,18 @@ import "../targets.css";
 import "../agents.css";
 
 const CHECKIN_HOURS = 4; // agents check in every 4 hours (checkin_interval_sec = 14400)
+const MAX_TOKEN_USES = 1000; // most PCs one token may enroll (MAX_TOKEN_USES in routers/agent.py)
+// Addresses only this PC can reach: a script or command made here would point other PCs at themselves.
+const LOOPBACK_HOST = /^(localhost|.+\.localhost|127(\.\d{1,3}){3}|\[::1\])$/i;
+
+function usesLeftText(status) {
+  if (!status) return "";
+  if (status.status === "expired") return "Expired: it enrolls no more PCs";
+  if (status.status === "unknown") return "This console no longer knows this token";
+  const { uses_left: left, max_uses: max } = status;
+  if (!left) return `Used up: it enrolled ${max === 1 ? "its one PC" : `all ${max} PCs`}`;
+  return `${left} of ${max} PC${max === 1 ? "" : "s"} left`;
+}
 const HEALTH = {
   online: { label: "Online", color: "#3ddc97" },
   stale: { label: "Late", color: "#f5d76e" },
@@ -114,7 +126,9 @@ export default function AgentManagement({ canAdmin = true }) {
   const [forbidden, setForbidden] = useState(false);
   const [notice, setNotice] = useState(null);
   const [ttl, setTtl] = useState(72);
+  const [maxUses, setMaxUses] = useState("1");
   const [token, setToken] = useState(null);
+  const [tokenStatus, setTokenStatus] = useState(null); // uses left, from /agent/tokens/check
   const [method, setMethod] = useState("script");
   const [info, setInfo] = useState(null); // console certificate fingerprint + what the served agent supports
   const [filter, setFilter] = useState("all");
@@ -122,6 +136,14 @@ export default function AgentManagement({ canAdmin = true }) {
   const [now, setNow] = useState(() => Date.now());
 
   const serverUrl = typeof window !== "undefined" ? window.location.origin : "";
+  const consoleIsLocal = typeof window !== "undefined" && LOOPBACK_HOST.test(window.location.hostname);
+  const networkExample = typeof window !== "undefined"
+    ? `${window.location.protocol}//<this server's IP address>${window.location.port ? `:${window.location.port}` : ""}`
+    : "";
+  // The address endpoints are given. Opened on localhost, the console uses its network address
+  // (AGENT_CONSOLE_URL on the server) instead, since localhost would send each PC to itself.
+  const networkUrl = info?.console_url || null;
+  const agentUrl = consoleIsLocal && networkUrl ? networkUrl : serverUrl;
 
   const fetchDevices = useCallback(async () => {
     try {
@@ -156,6 +178,17 @@ export default function AgentManagement({ canAdmin = true }) {
     return () => { alive = false; };
   }, [canAdmin]);
 
+  // Uses left on the token shown here: checked again whenever the device list refreshes (every
+  // 30 s), so it counts down as PCs enroll. The check does not use the token.
+  useEffect(() => {
+    if (!token) return undefined;
+    let alive = true;
+    api.post("/agent/tokens/check", { token: token.token })
+      .then((res) => { if (alive) setTokenStatus(res.data); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [token, devices]);
+
   const fleet = useMemo(() => devices
     .map((d) => ({ ...d, health: healthOf(d, now) }))
     .sort((a, b) => new Date(b.last_seen || 0) - new Date(a.last_seen || 0)), [devices, now]);
@@ -170,9 +203,15 @@ export default function AgentManagement({ canAdmin = true }) {
     && (!query.trim() || `${d.hostname} ${d.device_id} ${d.ip_address} ${d.os_info}`.toLowerCase().includes(query.trim().toLowerCase())));
 
   const generateToken = async () => {
+    const uses = Number(maxUses);
+    if (!Number.isInteger(uses) || uses < 1 || uses > MAX_TOKEN_USES) {
+      setNotice({ ok: false, text: `Enter how many PCs the token may enroll: a whole number from 1 to ${MAX_TOKEN_USES}.` });
+      return;
+    }
     try {
-      const res = await api.post("/agent/tokens/generate", { ttl_hours: ttl });
+      const res = await api.post("/agent/tokens/generate", { ttl_hours: ttl, max_uses: uses });
       setToken(res.data);
+      setTokenStatus({ status: "ok", can_enroll: true, uses_left: res.data.uses_left, max_uses: res.data.max_uses });
       setNotice(null);
     } catch (err) {
       setNotice({ ok: false, text: errorText(err, "Couldn't generate a token.") });
@@ -181,13 +220,13 @@ export default function AgentManagement({ canAdmin = true }) {
 
   // A self-signed or internal-CA console certificate is pinned by its fingerprint, so endpoints
   // that do not trust it can still enroll (the install script does the same automatically).
-  const pin = serverUrl.startsWith("https://") ? info?.console_cert_sha256 : null;
+  const pin = agentUrl.startsWith("https://") ? info?.console_cert_sha256 : null;
   const manualCommand = token
-    ? `vap-agent.exe enroll --url "${serverUrl}" --token "${token.token}"${pin ? ` --cert-sha256 "${pin}"` : ""}\nvap-agent.exe install\nvap-agent.exe start`
+    ? `vap-agent.exe enroll --url "${agentUrl}" --token "${token.token}"${pin ? ` --cert-sha256 "${pin}"` : ""}\nvap-agent.exe install\nvap-agent.exe start`
     : "";
   // An administrator PowerShell starts in C:\Windows\System32, so the script is run by its full path.
   const runScriptCommand = 'powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\\Downloads\\install-agent.ps1"';
-  const scriptHref = `/api/agent/installer-script?backend_url=${encodeURIComponent(serverUrl)}${token ? `&token=${encodeURIComponent(token.token)}` : ""}`;
+  const scriptHref = `/api/agent/installer-script?backend_url=${encodeURIComponent(agentUrl)}${token ? `&token=${encodeURIComponent(token.token)}` : ""}`;
 
   const copy = async (text, what) => {
     const ok = await copyText(text);
@@ -258,12 +297,45 @@ export default function AgentManagement({ canAdmin = true }) {
               {(info?.warnings || []).map((w) => (
                 <div key={w} className="so-notice so-notice--error" role="alert"><span>{w}</span></div>
               ))}
+              {consoleIsLocal && networkUrl && (
+                <div className="so-notice ag-warn" role="status">
+                  <span>
+                    This console is open at <code className="cc-mono">{serverUrl}</code>, an address other PCs cannot reach,
+                    so the install script and commands below send them to <code className="cc-mono">{networkUrl}</code> instead
+                    (AGENT_CONSOLE_URL on the server). That address must be reachable from the endpoints.
+                  </span>
+                </div>
+              )}
+              {consoleIsLocal && !networkUrl && (
+                <div className="so-notice ag-warn" role="alert">
+                  <span>
+                    This console is open at <code className="cc-mono">{serverUrl}</code>, an address only this PC can reach.
+                    Install scripts and commands made here send other PCs to that address, so they cannot enroll.
+                    Open the console by its network address, such as <code className="cc-mono">{networkExample}</code>, and download the install script there,
+                    or set AGENT_CONSOLE_URL to that address in the console&apos;s .env.
+                  </span>
+                </div>
+              )}
 
               <ol className="ag-steps">
                 <li>
                   <h3>1 · Create an enrollment token</h3>
-                  <p className="cc-muted">Each token enrolls one device, once.</p>
+                  <p className="cc-muted">Choose how many PCs the token may enroll. One downloaded install script then works on each of them, until the token is used up or expires.</p>
                   <div className="ag-row">
+                    <label className="ag-uses">
+                      <span>PCs</span>
+                      <input
+                        type="number"
+                        className="so-input"
+                        min={1}
+                        max={MAX_TOKEN_USES}
+                        step={1}
+                        inputMode="numeric"
+                        value={maxUses}
+                        onChange={(e) => setMaxUses(e.target.value)}
+                        aria-label={`Number of PCs this token may enroll (1 to ${MAX_TOKEN_USES})`}
+                      />
+                    </label>
                     <label>
                       <span className="cc-sr">Token lifetime</span>
                       <select className="so-input ti-select" value={ttl} onChange={(e) => setTtl(Number(e.target.value))}>
@@ -280,6 +352,9 @@ export default function AgentManagement({ canAdmin = true }) {
                     <div className="ag-token">
                       <code className="cc-mono">{token.token}</code>
                       <button type="button" className="cc-btn" onClick={() => copy(token.token, "Token")}>Copy</button>
+                      <span className={`ag-uses-left${tokenStatus && !tokenStatus.can_enroll ? " ag-uses-left--done" : ""}`} role="status">
+                        {usesLeftText(tokenStatus)}
+                      </span>
                       <span className="cc-muted">Expires {new Date(token.expires_at).toLocaleString()}</span>
                     </div>
                   )}
@@ -305,7 +380,7 @@ export default function AgentManagement({ canAdmin = true }) {
                     </div>
                   ) : (
                     <div className="ag-method">
-                      <p>Recommended, for one PC or many (Intune or a GPO startup script). This server's address{token ? " and your token" : ""} are filled in. It removes any earlier agent, checks the download's SHA-256, pins this console's certificate, installs to Program Files, enrolls and starts the service.</p>
+                      <p>Recommended, for one PC or many (Intune or a GPO startup script): the same script works on as many PCs as the token allows. This server's address{token ? " and your token" : ""} are filled in. It first asks the console and stops, changing nothing, if this PC is already enrolled or the token is used up or expired; otherwise it removes any earlier agent, checks the download's SHA-256, pins this console's certificate, installs to Program Files, enrolls and starts the service.</p>
                       <a className="cc-btn" href={scriptHref} download>Download install-agent.ps1</a>
                       {!token && <p className="cc-muted">Generate a token first, or paste one into the script later.</p>}
                       <p>Then run it in an administrator PowerShell, by its full path (that prompt starts in <code className="cc-mono">C:\Windows\System32</code>):</p>
@@ -316,7 +391,7 @@ export default function AgentManagement({ canAdmin = true }) {
                       <p className="cc-muted">If your browser saved it under another name, such as <code className="cc-mono">install-agent (1).ps1</code>, or in another folder, use that path.</p>
                     </div>
                   )}
-                  <p className="cc-muted ag-server">Agents will report to <code className="cc-mono">{serverUrl}</code>. This address must be reachable from the endpoints.</p>
+                  <p className="cc-muted ag-server">Agents will report to <code className="cc-mono">{agentUrl}</code>. This address must be reachable from the endpoints.</p>
                   {pin && (
                     <p className="cc-muted ag-server">Console certificate fingerprint (SHA-256): <code className="cc-mono" style={{ wordBreak: "break-all" }}>{pin}</code></p>
                   )}

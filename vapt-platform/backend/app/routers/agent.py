@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import FileResponse
 from passlib.context import CryptContext
 from pydantic import BaseModel, BeforeValidator, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -61,14 +62,46 @@ class EnrollResponse(BaseModel):
     checkin_interval_sec: int = 14400  # Default 4 hours
 
 
+MAX_TOKEN_USES = 1000  # most PCs one enrollment token (one install script) may enroll
+
+
 class TokenGenerateRequest(BaseModel):
     ttl_hours: int = Field(default=72, ge=1, le=720)
+    # How many PCs the token may enroll. One downloaded install-agent.ps1 carries one token, so a
+    # token for many PCs lets the same script be run on each of them.
+    max_uses: int = Field(default=1, ge=1, le=MAX_TOKEN_USES)
 
 
 class TokenGenerateResponse(BaseModel):
     token: str
     created_at: datetime
     expires_at: datetime
+    max_uses: int
+    uses_left: int
+
+
+class TokenCheckRequest(BaseModel):
+    # The token, or its SHA-256 (hex). The install script sends the SHA-256, so the token itself
+    # only ever leaves the PC through the agent's certificate-pinned enrollment.
+    token: str | None = Field(default=None, max_length=200)
+    token_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    # The PC being set up (the install script sends both): its host name, which the agent enrolls
+    # as hardware_id, and the DeviceID of the agent already enrolled there, if any.
+    hostname: str | None = Field(default=None, max_length=255)
+    device_id: str | None = Field(default=None, max_length=64)
+
+
+class TokenCheckResponse(BaseModel):
+    can_enroll: bool
+    status: str  # "ok", "used_up", "expired" or "unknown"
+    message: str
+    max_uses: int | None = None
+    uses_left: int | None = None
+    expires_at: datetime | None = None
+    # This console's record of that PC: "active" (enrolling again would be refused), "revoked"
+    # (an administrator must delete it first) or None. Only reported for a token this console knows.
+    device_status: str | None = None
+    device_id: str | None = None
 
 
 class AssetFactPayload(BaseModel):
@@ -167,12 +200,60 @@ def get_preferred_physical_ip(ip_list: list[str] | None = None, fallback_ip: str
     return ip_list[0] if (ip_list and len(ip_list) > 0) else (fallback_ip or "127.0.0.1")
 
 
+def _utc(value: datetime | None) -> datetime | None:
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def enrollment_token_status(entry: AgentEnrollmentToken | None) -> tuple[str, str]:
+    """("ok" | "unknown" | "expired" | "used_up", message for whoever is enrolling a PC)."""
+    if entry is None:
+        return "unknown", ("This console does not know this enrollment token. Generate a token on the "
+                           "Agents page and download install-agent.ps1 again.")
+    expires_at = _utc(entry.expires_at)
+    if expires_at and expires_at < datetime.now(timezone.utc):
+        return "expired", ("This enrollment token expired on " + expires_at.strftime("%Y-%m-%d %H:%M UTC")
+                           + ". Generate a new token on the Agents page and download install-agent.ps1 again.")
+    if (entry.use_count or 0) >= (entry.max_uses or 1):
+        allowed = entry.max_uses or 1
+        return "used_up", (f"This enrollment token has already enrolled the {allowed} PC{'s' if allowed != 1 else ''} "
+                           "it allows. Generate a new token on the Agents page (with enough PCs) and download "
+                           "install-agent.ps1 again.")
+    return "ok", "The enrollment token can enroll this PC."
+
+
+def device_for_hardware_id(db: Session, hardware_id: str | None) -> AgentDevice | None:
+    """The enrolled device with this hardware id (the PC's host name; Windows host names ignore case),
+    preferring an active one."""
+    hardware_id = (hardware_id or "").strip()
+    if not hardware_id:
+        return None
+    matches = db.query(AgentDevice).filter(func.lower(AgentDevice.hardware_id) == hardware_id.lower()).all()
+    return next((d for d in matches if d.status == "active"), matches[0] if matches else None)
+
+
+def _count_token_use(db: Session, entry: AgentEnrollmentToken) -> bool:
+    """Count one enrollment against the token; False when it is already used up. The guarded UPDATE
+    keeps the count within max_uses even if two enrollments both saw a use left."""
+    counted = (
+        db.query(AgentEnrollmentToken)
+        .filter(AgentEnrollmentToken.id == entry.id,
+                AgentEnrollmentToken.use_count < AgentEnrollmentToken.max_uses)
+        .update({
+            AgentEnrollmentToken.use_count: AgentEnrollmentToken.use_count + 1,
+            AgentEnrollmentToken.is_used: AgentEnrollmentToken.use_count + 1 >= AgentEnrollmentToken.max_uses,
+        }, synchronize_session=False)
+    )
+    return counted == 1
+
+
 @router.post("/enroll", response_model=EnrollResponse)
 def enroll_agent_device(request: Request, payload: EnrollRequest, db: Session = Depends(get_db)):
-    """Single-use enrollment token bootstrap trust endpoint."""
+    """Enroll a PC with a token that may enroll a set number of PCs (one by default)."""
     presented = payload.token.strip()
-    # Tokens are stored hashed (older plaintext rows are hashed at startup). Lock the row so two
-    # concurrent enrollments cannot both consume a single-use token.
+    # Tokens are stored hashed (older plaintext rows are hashed at startup). Lock the row so
+    # concurrent enrollments with the same token are counted one after another.
     token_entry = (
         db.query(AgentEnrollmentToken)
         .filter(AgentEnrollmentToken.token == stored_enrollment_token(presented))
@@ -180,23 +261,14 @@ def enroll_agent_device(request: Request, payload: EnrollRequest, db: Session = 
         .first()
     )
 
-    if not token_entry or token_entry.is_used:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or previously used enrollment token.",
-        )
-
-    expires_at = token_entry.expires_at
-    if expires_at is not None and expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if expires_at and expires_at < datetime.now(timezone.utc):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Enrollment token has expired.",
-        )
-
-    # Invalidate token so it cannot be reused (Single-Use Requirement)
-    token_entry.is_used = True
+    token_status, message = enrollment_token_status(token_entry)
+    if token_status == "ok" and not _count_token_use(db, token_entry):
+        token_status, message = "used_up", ("This enrollment token was just used up by other PCs. Generate a "
+                                            "new token on the Agents page (with enough PCs).")
+    if token_status != "ok":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
+    # The use is only kept if this enrollment is committed below; a refused enrollment (an already
+    # enrolled or revoked PC) is rolled back and does not use the token up.
 
     # Determine remote client IP from headers or direct socket
     forwarded_for = request.headers.get("x-forwarded-for")
@@ -211,7 +283,7 @@ def enroll_agent_device(request: Request, payload: EnrollRequest, db: Session = 
     # for reference only, so one enrollment token can never overwrite another device's key.
     hardware_id = (payload.hardware_id or "").strip() or None
     if hardware_id:
-        existing = db.query(AgentDevice).filter(AgentDevice.hardware_id == hardware_id).first()
+        existing = device_for_hardware_id(db, hardware_id)
         if existing and existing.status == "revoked":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -472,7 +544,7 @@ def generate_enrollment_token(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
 ):
-    """Generate a single-use agent enrollment token."""
+    """Generate an agent enrollment token that may enroll up to max_uses PCs (one by default)."""
     raw_token = f"vap_tok_{secrets.token_hex(16)}"
     expires_at = datetime.now(timezone.utc) + timedelta(hours=payload.ttl_hours)
 
@@ -480,6 +552,8 @@ def generate_enrollment_token(
         token=stored_enrollment_token(raw_token),
         created_by=current_user.username,
         is_used=False,
+        max_uses=payload.max_uses,
+        use_count=0,
         expires_at=expires_at,
     )
     db.add(entry)
@@ -491,6 +565,43 @@ def generate_enrollment_token(
         token=raw_token,
         created_at=entry.created_at,
         expires_at=entry.expires_at,
+        max_uses=entry.max_uses,
+        uses_left=entry.max_uses - entry.use_count,
+    )
+
+
+@router.post("/tokens/check", response_model=TokenCheckResponse)
+def check_enrollment_token(payload: TokenCheckRequest, db: Session = Depends(get_db)):
+    """Whether a token can still enroll a PC, without using it. The install script asks this before
+    it removes an earlier agent, and the Agents page uses it to show how many PCs are left."""
+    if payload.token_sha256:
+        stored = "sha256:" + payload.token_sha256.lower()
+    elif payload.token and payload.token.strip():
+        stored = stored_enrollment_token(payload.token.strip())
+    else:
+        raise HTTPException(status_code=422, detail="Send the enrollment token or its SHA-256.")
+    entry = db.query(AgentEnrollmentToken).filter(AgentEnrollmentToken.token == stored).first()
+    token_status, message = enrollment_token_status(entry)
+    if entry is None:
+        # Nothing about devices for an unknown token: this endpoint has no login.
+        return TokenCheckResponse(can_enroll=False, status=token_status, message=message)
+    # The PC's own enrollment (by its DeviceID) first, so a renamed PC is still recognised; then
+    # whatever the host name is enrolled as, which is what /agent/enroll refuses on.
+    device = None
+    if payload.device_id and payload.device_id.strip():
+        device = db.query(AgentDevice).filter(AgentDevice.device_id == payload.device_id.strip()).first()
+    if device is None:
+        device = device_for_hardware_id(db, payload.hostname)
+    max_uses = entry.max_uses or 1
+    return TokenCheckResponse(
+        can_enroll=token_status == "ok",
+        status=token_status,
+        message=message,
+        max_uses=max_uses,
+        uses_left=max(0, max_uses - (entry.use_count or 0)),
+        expires_at=_utc(entry.expires_at),
+        device_status=device.status if device else None,
+        device_id=device.device_id if device else None,
     )
 
 
@@ -653,7 +764,9 @@ def enrollment_info(_admin: User = Depends(require_admin)):
                         "(it writes backend/bin/vap-agent.exe), then rebuild the API image.")
     elif pin and not agent["supports_tls_pin"]:
         warnings.append(OUTDATED_AGENT)
-    return {"console_cert_sha256": pin, "agent": agent, "warnings": warnings}
+    # Where other PCs reach this console. The Agents page uses it when it is itself opened on
+    # localhost, an address that would send every PC back to itself.
+    return {"console_cert_sha256": pin, "agent": agent, "warnings": warnings, "console_url": agent_console_url()}
 
 
 @router.get("/download")
@@ -671,6 +784,28 @@ def download_agent_binary():
 
 _TOKEN_RE = re.compile(r"^vap_tok_[0-9a-f]{32}$")
 _URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-]+(:\d{1,5})?$")
+_LOOPBACK_HOST_RE = re.compile(r"^(localhost|.+\.localhost|127(\.\d{1,3}){3}|::1)$", re.IGNORECASE)
+
+
+def is_loopback_url(url: str | None) -> bool:
+    """localhost, 127.x.x.x or [::1]: an address that only reaches the PC it is used on."""
+    from urllib.parse import urlsplit
+
+    try:
+        host = urlsplit((url or "").strip()).hostname or ""
+    except ValueError:
+        return False
+    return bool(_LOOPBACK_HOST_RE.match(host))
+
+
+def agent_console_url() -> str | None:
+    """The address other PCs use to reach this console: AGENT_CONSOLE_URL, else FRONTEND_BASE_URL,
+    and only if it is not a loopback address (those never reach the console from another PC)."""
+    for name in ("AGENT_CONSOLE_URL", "FRONTEND_BASE_URL"):
+        url = os.getenv(name, "").strip().rstrip("/")
+        if url and _URL_RE.match(url) and not is_loopback_url(url):
+            return url
+    return None
 
 _PIN_HELPER = r"""
 # Trust the console's own certificate (pinned by fingerprint) even if it is self-signed or issued
@@ -712,7 +847,8 @@ def download_installer_script(
 
     Both values are strictly validated before being written into the script so a crafted link
     cannot inject PowerShell. The server address comes from the console (the address the admin
-    is using) or FRONTEND_BASE_URL; it must be reachable from the endpoints being enrolled.
+    is using) or FRONTEND_BASE_URL; it must be reachable from the endpoints being enrolled, so a
+    localhost / 127.x address is replaced by AGENT_CONSOLE_URL (see agent_console_url) when set.
 
     The script refuses to install a binary whose SHA-256 differs from the one the server reports
     here (so a tampered download, e.g. over plain HTTP, is never run as SYSTEM), pins the console's
@@ -720,6 +856,9 @@ def download_installer_script(
     """
     safe_token = token if _TOKEN_RE.match(token or "") else "PASTE_ENROLLMENT_TOKEN_HERE"
     candidate = (backend_url or os.getenv("FRONTEND_BASE_URL", "")).strip().rstrip("/")
+    if not candidate or is_loopback_url(candidate):
+        # Opened on localhost, the console would send every PC back to itself.
+        candidate = agent_console_url() or candidate
     safe_url = candidate if _URL_RE.match(candidate) else "https://YOUR_SERVER_ADDRESS"
     binary_sha = agent_binary_sha256() or ""
     cert_sha = console_certificate_sha256() if safe_url.startswith("https://") else None
@@ -732,6 +871,12 @@ def download_installer_script(
         'Write-Warning "The console address uses plain HTTP. The agent binary is still verified by its SHA-256, '
         'but the agent key will travel unencrypted. Use the https:// console address."\n'
         if safe_url.startswith("http://") else ""
+    )
+    loopback_warning = (
+        f'Write-Warning "This script was made for {safe_url}, an address that only reaches the PC it runs on. '
+        'On any other PC, download install-agent.ps1 again with the console opened by its network address '
+        '(or set AGENT_CONSOLE_URL on the console)."\n'
+        if is_loopback_url(safe_url) else ""
     )
     ps_content = f"""#Requires -RunAsAdministrator
 # VAP Windows Endpoint Agent - install script (one PC, or many through Intune / a GPO startup script).
@@ -750,9 +895,41 @@ $ExePath = "$InstallDir\\vap-agent.exe"
 if ($EnrollmentToken -notmatch '^vap_tok_[0-9a-f]{{32}}$') {{
     throw "This script has no enrollment token. On the console's Agents page, generate a token and download install-agent.ps1 again (or put the token in place of PASTE_ENROLLMENT_TOKEN_HERE above). Nothing was changed."
 }}
-{outdated_block}{http_warning}{pin_block}
-# Start clean: remove an earlier VAP Agent service (wherever its .exe was) and its old enrollment.
+{outdated_block}{http_warning}{loopback_warning}{pin_block}
+# Before anything on this PC is changed, ask the console whether this PC is enrolled already and
+# whether the token can still enroll a PC. Only the token's SHA-256 is sent; nothing is used up.
+$Hostname = [System.Net.Dns]::GetHostName()  # what the agent enrolls as (Go's os.Hostname)
 $OldService = Get-Service -Name "VAPAgent" -ErrorAction SilentlyContinue
+$LocalDeviceId = (Get-ItemProperty -Path "HKLM:\\SOFTWARE\\VAP\\Agent" -Name "DeviceID" -ErrorAction SilentlyContinue).DeviceID
+Write-Host "Checking this PC ($Hostname) and the enrollment token with the console at $BackendUrl..."
+$Sha = [System.Security.Cryptography.SHA256]::Create()
+$TokenSha256 = -join ($Sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($EnrollmentToken)) | ForEach-Object {{ $_.ToString("x2") }})
+$Check = @{{ UseBasicParsing = $true; Method = "Post"; Uri = "$BackendUrl/api/agent/tokens/check"; ContentType = "application/json"; Body = (@{{ token_sha256 = $TokenSha256; hostname = $Hostname; device_id = $LocalDeviceId }} | ConvertTo-Json) }}
+if ($ServerCertSha256 -and $PSVersionTable.PSVersion.Major -ge 6) {{ $Check.SkipCertificateCheck = $true }}
+try {{
+    $TokenCheck = Invoke-RestMethod @Check
+}} catch {{
+    throw "Could not reach the console at $BackendUrl to check the enrollment token ($($_.Exception.Message)). Make sure this PC can reach that address. Nothing was changed."
+}}
+if ($TokenCheck.device_status -eq "active") {{
+    if ($OldService -and $LocalDeviceId -and $LocalDeviceId -eq $TokenCheck.device_id) {{
+        # Run again on an enrolled PC (a GPO startup script runs at every boot): nothing to do.
+        Write-Host "This PC is already enrolled with this console as $LocalDeviceId (agent service: $($OldService.Status)). Nothing was changed."
+        if ($OldService.Status -ne "Running") {{ Write-Warning "The VAPAgent service is not running. Start it with: Start-Service VAPAgent" }}
+        exit 0
+    }}
+    throw "This console already has an active agent for this PC ($Hostname) as $($TokenCheck.device_id), so it would refuse to enroll it again. To reinstall, revoke and then delete $($TokenCheck.device_id) on the Agents page, then run this script again. Nothing was changed."
+}}
+if ($TokenCheck.device_status -eq "revoked") {{
+    throw "This PC ($Hostname) is revoked on the console as $($TokenCheck.device_id). An administrator must delete it on the Agents page before it can enroll again. Nothing was changed."
+}}
+if (-not $TokenCheck.can_enroll) {{
+    throw "$($TokenCheck.message) Nothing was changed."
+}}
+Write-Host "The enrollment token can enroll $($TokenCheck.uses_left) more PC(s) (of $($TokenCheck.max_uses)); it expires $($TokenCheck.expires_at)."
+
+# Start clean: remove an earlier VAP Agent service (wherever its .exe was) and its old enrollment
+# (one this console no longer has, or one with another console).
 if ($OldService) {{
     Write-Host "Removing the existing VAP Agent service..."
     if ($OldService.Status -ne "Stopped") {{ Stop-Service -Name "VAPAgent" -Force -ErrorAction SilentlyContinue }}

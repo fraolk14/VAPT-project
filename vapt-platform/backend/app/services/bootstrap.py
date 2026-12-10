@@ -384,6 +384,11 @@ def ensure_runtime_schema() -> None:
         )
         """,
         "CREATE INDEX IF NOT EXISTS ix_agent_enrollment_tokens_token ON agent_enrollment_tokens (token)",
+        # Tokens that enroll several PCs: tokens from before this were single-use, and a used one
+        # counts as used up.
+        "ALTER TABLE agent_enrollment_tokens ADD COLUMN IF NOT EXISTS max_uses INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE agent_enrollment_tokens ADD COLUMN IF NOT EXISTS use_count INTEGER NOT NULL DEFAULT 0",
+        "UPDATE agent_enrollment_tokens SET use_count = max_uses WHERE is_used AND use_count < max_uses",
         """
         CREATE TABLE IF NOT EXISTS software_allowlist (
             id SERIAL PRIMARY KEY,
