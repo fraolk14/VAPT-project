@@ -6,9 +6,10 @@ import (
 	"time"
 )
 
-// AddressPollInterval is how often the service looks at the PC's IPv4 addresses. Looking is cheap
-// (it lists the network adapters); a check-in only follows when the addresses changed.
-const AddressPollInterval = 2 * time.Minute
+// AddressPollInterval is how often the service looks at the PC's IPv4 addresses and whether a
+// check-in is due. Looking is cheap (it lists the network adapters); a check-in only follows when
+// the addresses changed or one is due (see CheckinSchedule).
+const AddressPollInterval = time.Minute
 
 // addressRetryAfter keeps a PC that cannot reach the console from repeating the full collection
 // every poll: a failed address-change check-in is retried after this long, or at the next change.

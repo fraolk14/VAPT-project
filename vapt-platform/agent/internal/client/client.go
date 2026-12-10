@@ -28,6 +28,13 @@ type Config struct {
 	keyWasPlaintext bool
 }
 
+// DefaultConsoleURL is the console an agent uses when it was given no address: the production
+// console. Install scripts and the Agents page's enroll command always pass the address (and the
+// certificate pin) of the console they came from. A build for another console sets it with the
+// linker flag -X vap-agent/internal/client.DefaultConsoleURL=https://host:port (build_agent.cmd
+// does this when VAP_CONSOLE_URL is set).
+var DefaultConsoleURL = "https://192.168.10.25:18443"
+
 type AgentClient struct {
 	cfg        Config
 	httpClient *http.Client
@@ -35,7 +42,7 @@ type AgentClient struct {
 
 func NewAgentClient(cfg Config) *AgentClient {
 	if cfg.BackendURL == "" {
-		cfg.BackendURL = "http://localhost:18080"
+		cfg.BackendURL = DefaultConsoleURL
 	}
 	if strings.HasPrefix(strings.ToLower(cfg.BackendURL), "http://") {
 		fmt.Println("Warning: the VAP console URL uses plain HTTP; the agent key and inventory travel unencrypted. Use https://.")
@@ -66,7 +73,7 @@ func ReadTLSPinFromRegistry() string {
 // LoadConfigFromRegistry retrieves BackendURL, DeviceID, and AgentKey from Registry HKLM\SOFTWARE\VAP\Agent or config.json
 func LoadConfigFromRegistry() (Config, error) {
 	var cfg Config
-	cfg.BackendURL = "http://localhost:18080"
+	cfg.BackendURL = DefaultConsoleURL
 	cfg.CheckinInterval = 14400
 
 	// 1. Try Registry
