@@ -101,6 +101,26 @@ class AIFindingRecommendationResponse(BaseModel):
     items: list[AIFindingRecommendation] = Field(default_factory=list)
 
 
+class AIJobResponse(BaseModel):
+    """An analysis running in the background (see app.services.ai_jobs)."""
+    job_id: str | None = None
+    finding_id: str | None = None
+    analysis_type: str
+    status: Literal["queued", "running", "done", "error"]
+    phase: str = "done"
+    message: str = ""
+    ahead: int | None = None  # analyses still in front of this one
+    elapsed_seconds: float = 0
+    tokens: int = 0  # tokens the model has written so far
+    result: dict | None = None  # AIAnalysisEnvelope or AIAssistResponse, once done
+    error: str | None = None
+    error_status: int | None = None
+
+
+class AIWarmupResponse(BaseModel):
+    state: Literal["loaded", "loading", "unavailable", "not_needed"]
+
+
 class AIStatusResponse(BaseModel):
     available: bool
     provider: str
