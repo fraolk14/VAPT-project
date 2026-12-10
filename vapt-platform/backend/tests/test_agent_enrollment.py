@@ -496,8 +496,34 @@ class ServedAgentTests(unittest.TestCase):
         # Another active or a revoked record for this host name: stop with what to do.
         self.assertIn("revoke and then delete $($TokenCheck.device_id) on the Agents page", script[enrolled:cleanup])
         self.assertIn('if ($TokenCheck.device_status -eq "revoked")', script[enrolled:cleanup])
-        self.assertEqual(script[enrolled:cleanup].count("Nothing was changed."), 4)
+        self.assertEqual(script[enrolled:cleanup].count("Nothing was changed."), 3)
         self.assertEqual(script.count('$OldService = Get-Service'), 1)
+
+    def test_install_script_updates_and_starts_the_agent_on_an_enrolled_pc(self):
+        """Run again on an enrolled PC (e.g. a GPO startup script), the script keeps the enrollment but
+        brings the agent up to date, makes it start with Windows, and starts it."""
+        self.serve(CURRENT_AGENT)
+        script = self.client.get("/agent/installer-script", params={
+            "token": "vap_tok_" + "b" * 32, "backend_url": "https://vap.example.test:18443"}).text
+        enrolled = script.index('if ($TokenCheck.device_status -eq "active")')
+        branch = script[enrolled:script.index("exit 0", enrolled)]
+        self.assertIn("-ne $ExpectedSha256", branch)
+        self.assertIn("Install-VerifiedAgent $CurrentExe", branch)
+        self.assertIn('& "$CurrentExe" install', branch)
+        self.assertIn('Start-Service -Name "VAPAgent"', branch)
+        self.assertNotIn("enroll --url", branch)  # the enrollment is kept
+        # The function is defined after the token check (nothing is downloaded before it) and
+        # before its first use; it verifies the download before replacing the running agent.
+        defined = script.index("function Install-VerifiedAgent")
+        self.assertLess(script.index('"$BackendUrl/api/agent/tokens/check"'), defined)
+        self.assertLess(defined, enrolled)
+        body = script[defined:script.index("\n}", defined)]
+        self.assertLess(body.index("Get-FileHash"), body.index("Stop-Service"))
+        self.assertLess(body.index("Stop-Service"), body.index("Move-Item"))
+        # A fresh install uses the same verified download, and stops if the service cannot be installed.
+        self.assertIn("Install-VerifiedAgent $ExePath", script)
+        self.assertEqual(script.count("Invoke-WebRequest"), 1)
+        self.assertIn("Installing the service failed", script)
 
     def test_a_localhost_console_hands_out_its_network_address(self):
         """Opened on localhost, the console would send every PC back to itself ("Unable to connect")."""

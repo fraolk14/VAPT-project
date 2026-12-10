@@ -911,11 +911,53 @@ try {{
 }} catch {{
     throw "Could not reach the console at $BackendUrl to check the enrollment token ($($_.Exception.Message)). Make sure this PC can reach that address. Nothing was changed."
 }}
+
+# Download the agent this console serves, check it against the SHA-256 the console published, and
+# put it at $Target (stopping the service first when it runs from there).
+function Install-VerifiedAgent([string]$Target) {{
+    $TempExe = "$Target.download"
+    $Download = @{{ UseBasicParsing = $true; Uri = "$BackendUrl/api/agent/download"; OutFile = $TempExe }}
+    # PowerShell 7 ignores the certificate pin above; the file is still checked against its SHA-256 below.
+    if ($ServerCertSha256 -and $PSVersionTable.PSVersion.Major -ge 6) {{ $Download.SkipCertificateCheck = $true }}
+    Invoke-WebRequest @Download
+
+    if (-not $ExpectedSha256) {{
+        Remove-Item -Force $TempExe
+        throw "The server did not publish the agent's SHA-256; refusing to install an unverified binary."
+    }}
+    $ActualSha256 = (Get-FileHash -Algorithm SHA256 -Path $TempExe).Hash
+    if ($ActualSha256 -ne $ExpectedSha256) {{
+        Remove-Item -Force $TempExe
+        throw "Agent binary integrity check failed (expected $ExpectedSha256, got $ActualSha256). Not installed."
+    }}
+    $Signature = Get-AuthenticodeSignature -FilePath $TempExe
+    if ($Signature.Status -eq "Valid") {{
+        Write-Host "Agent binary is signed by: $($Signature.SignerCertificate.Subject)"
+    }} else {{
+        Write-Warning "Agent binary is not Authenticode-signed (status: $($Signature.Status)); integrity was verified by SHA-256."
+    }}
+    $Service = Get-Service -Name "VAPAgent" -ErrorAction SilentlyContinue
+    if ($Service -and $Service.Status -ne "Stopped") {{
+        Stop-Service -Name "VAPAgent" -Force
+        $Service.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(60))
+    }}
+    if (Test-Path $Target) {{ Remove-Item -Force $Target }}
+    Move-Item -Force $TempExe $Target
+}}
 if ($TokenCheck.device_status -eq "active") {{
     if ($OldService -and $LocalDeviceId -and $LocalDeviceId -eq $TokenCheck.device_id) {{
-        # Run again on an enrolled PC (a GPO startup script runs at every boot): nothing to do.
-        Write-Host "This PC is already enrolled with this console as $LocalDeviceId (agent service: $($OldService.Status)). Nothing was changed."
-        if ($OldService.Status -ne "Running") {{ Write-Warning "The VAPAgent service is not running. Start it with: Start-Service VAPAgent" }}
+        # Run again on an enrolled PC (a GPO startup script runs at every boot): keep the enrollment,
+        # bring the agent up to date, and make sure it starts with Windows and is running.
+        $CurrentExe = ((Get-CimInstance Win32_Service -Filter "Name='VAPAgent'").PathName).Trim().Trim('"')
+        if ((Get-FileHash -Algorithm SHA256 -Path $CurrentExe -ErrorAction SilentlyContinue).Hash -ne $ExpectedSha256) {{
+            Write-Host "Updating the VAP Agent at $CurrentExe..."
+            Install-VerifiedAgent $CurrentExe
+        }}
+        # Starts with Windows (delayed), restarts after a failure, and a start task covers a missed boot start.
+        & "$CurrentExe" install
+        if ($LASTEXITCODE -ne 0) {{ Write-Warning "Could not set the agent service to start with Windows (exit code $LASTEXITCODE)." }}
+        if ((Get-Service -Name "VAPAgent").Status -ne "Running") {{ Start-Service -Name "VAPAgent" }}
+        Write-Host "This PC is already enrolled with this console as $LocalDeviceId. Its agent is up to date and running."
         exit 0
     }}
     throw "This console already has an active agent for this PC ($Hostname) as $($TokenCheck.device_id), so it would refuse to enroll it again. To reinstall, revoke and then delete $($TokenCheck.device_id) on the Agents page, then run this script again. Nothing was changed."
@@ -944,32 +986,7 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 & icacls.exe "$InstallDir" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 
 Write-Host "Downloading VAP Agent binary..."
-$TempExe = "$InstallDir\\vap-agent.download"
-$Download = @{{ UseBasicParsing = $true; Uri = "$BackendUrl/api/agent/download"; OutFile = $TempExe }}
-# PowerShell 7 ignores the certificate pin above; the file is still checked against its SHA-256 below.
-if ($ServerCertSha256 -and $PSVersionTable.PSVersion.Major -ge 6) {{ $Download.SkipCertificateCheck = $true }}
-Invoke-WebRequest @Download
-
-if (-not $ExpectedSha256) {{
-    Remove-Item -Force $TempExe
-    throw "The server did not publish the agent's SHA-256; refusing to install an unverified binary."
-}}
-$ActualSha256 = (Get-FileHash -Algorithm SHA256 -Path $TempExe).Hash
-if ($ActualSha256 -ne $ExpectedSha256) {{
-    Remove-Item -Force $TempExe
-    throw "Agent binary integrity check failed (expected $ExpectedSha256, got $ActualSha256). Not installed."
-}}
-$Signature = Get-AuthenticodeSignature -FilePath $TempExe
-if ($Signature.Status -eq "Valid") {{
-    Write-Host "Agent binary is signed by: $($Signature.SignerCertificate.Subject)"
-}} else {{
-    Write-Warning "Agent binary is not Authenticode-signed (status: $($Signature.Status)); integrity was verified by SHA-256."
-}}
-if (Test-Path $ExePath) {{
-    try {{ & "$ExePath" stop | Out-Null }} catch {{ }}
-    Remove-Item -Force $ExePath
-}}
-Move-Item -Force $TempExe $ExePath
+Install-VerifiedAgent $ExePath
 
 if ($ServerCertSha256) {{
     $RegPath = "HKLM:\\SOFTWARE\\VAP\\Agent"
@@ -981,8 +998,9 @@ Write-Host "Enrolling endpoint with VAP platform..."
 & "$ExePath" enroll --url "$BackendUrl" --token "$EnrollmentToken"
 if ($LASTEXITCODE -ne 0) {{ throw "Enrollment failed (exit code $LASTEXITCODE)." }}
 
-Write-Host "Installing VAP Windows Service..."
+Write-Host "Installing VAP Windows Service (starts with Windows, restarts after a failure)..."
 & "$ExePath" install
+if ($LASTEXITCODE -ne 0) {{ throw "Installing the service failed (exit code $LASTEXITCODE)." }}
 
 Write-Host "Starting VAP Windows Service..."
 & "$ExePath" start

@@ -21,18 +21,35 @@ import (
 const serviceName = "VAPAgent"
 const serviceDesc = "VAP Endpoint Security & Misconfiguration Inventory Agent Service"
 
+// Power broadcast events (PBT_*) that mean the PC resumed from sleep or hibernation.
+const (
+	pbtResumeSuspend   = 0x7
+	pbtResumeAutomatic = 0x12
+)
+
 type vapService struct{}
 
 func (m *vapService) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (ssec bool, errno uint32) {
-	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown
+	// Power events tell the service when the PC wakes from sleep or hibernation (also what "Shut
+	// down" is when Fast Startup is on), so it can check in at once.
+	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent
 	changes <- svc.Status{State: svc.StartPending}
 	changes <- svc.Status{State: svc.Running, Accepts: cmdsAccepted}
 
 	log.Println("VAP Agent Windows Service started.")
 
+	// Make sure Windows starts the service at every boot and restarts it after a failure (agents
+	// installed by older versions have neither). In the background: it must not hold up the start.
+	go func() {
+		if err := ensureOwnAutoStart(); err != nil {
+			log.Printf("Could not check the service's startup settings: %v\n", err)
+		}
+	}()
+
 	// The console keeps the address from the last check-in, so a new DHCP lease, another Wi-Fi
 	// network or a VPN is reported straight away rather than at the next 4-hourly check-in.
 	watch := &client.AddressWatch{}
+	schedule := &client.CheckinSchedule{}
 	checkin := func(reason string) {
 		addrs := collector.AddressSnapshot()
 		cfg, _ := client.LoadConfigFromRegistry()
@@ -40,29 +57,36 @@ func (m *vapService) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 		if err != nil {
 			log.Printf("%s checkin error: %v\n", reason, err)
 		}
-		watch.CheckedIn(addrs, err == nil, time.Now())
+		now := time.Now()
+		watch.CheckedIn(addrs, err == nil, now)
+		schedule.CheckedIn(err == nil, now)
 	}
 
 	checkin("Initial")
 
-	ticker := time.NewTicker(4 * time.Hour)
+	// Each minute: check in when one is due (every 4 hours, sooner after a failed attempt or a
+	// wake-up), or when the PC's addresses changed.
+	ticker := time.NewTicker(client.AddressPollInterval)
 	defer ticker.Stop()
-	addressTicker := time.NewTicker(client.AddressPollInterval)
-	defer addressTicker.Stop()
 
 loop:
 	for {
 		select {
 		case <-ticker.C:
-			log.Println("Executing periodic VAP Agent checkin...")
-			checkin("Periodic")
-		case <-addressTicker.C:
-			if addrs := collector.AddressSnapshot(); watch.Changed(addrs, time.Now()) {
+			now := time.Now()
+			if schedule.Due(now) {
+				checkin("Scheduled")
+			} else if addrs := collector.AddressSnapshot(); watch.Changed(addrs, now) {
 				log.Printf("Network addresses changed to %v; checking in now.\n", addrs)
 				checkin("Address-change")
 			}
 		case c := <-r:
 			switch c.Cmd {
+			case svc.PowerEvent:
+				if c.EventType == pbtResumeAutomatic || c.EventType == pbtResumeSuspend {
+					log.Println("The PC woke up; checking in.")
+					schedule.Woke()
+				}
 			case svc.Interrogate:
 				changes <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
@@ -85,8 +109,8 @@ func main() {
 		switch cmd {
 		case "enroll":
 			enrollFlags := flag.NewFlagSet("enroll", flag.ExitOnError)
-			url := enrollFlags.String("url", "http://localhost:18080", "VAP Backend URL")
-			token := enrollFlags.String("token", "", "Single-use Enrollment Token")
+			url := enrollFlags.String("url", client.DefaultConsoleURL, "VAP console address")
+			token := enrollFlags.String("token", "", "Enrollment token from the console's Agents page")
 			certPin := enrollFlags.String("cert-sha256", "", "SHA-256 fingerprint of the console's TLS certificate (self-signed / internal CA)")
 			_ = enrollFlags.Parse(os.Args[2:])
 
@@ -116,7 +140,7 @@ func main() {
 			if err := installService(); err != nil {
 				log.Fatalf("Failed to install service: %v", err)
 			}
-			fmt.Println("VAP Agent Windows Service installed successfully.")
+			fmt.Println("VAP Agent Windows Service installed; it starts with Windows and restarts after a failure.")
 			return
 
 		case "uninstall":
@@ -170,7 +194,8 @@ func printUsage() {
 	fmt.Println("Usage:")
 	fmt.Println("  vap-agent.exe enroll --url <CONSOLE_URL> --token <ENROLLMENT_TOKEN> [--cert-sha256 <FINGERPRINT>]")
 	fmt.Println("                           # the console's Agents page shows this command filled in")
-	fmt.Println("  vap-agent.exe install    # Install Windows Service")
+	fmt.Println("                           # --url defaults to " + client.DefaultConsoleURL)
+	fmt.Println("  vap-agent.exe install    # Install the Windows Service (starts with Windows, restarts after a failure)")
 	fmt.Println("  vap-agent.exe start      # Start Windows Service")
 	fmt.Println("  vap-agent.exe stop       # Stop Windows Service")
 	fmt.Println("  vap-agent.exe uninstall  # Uninstall Windows Service")
@@ -208,14 +233,24 @@ func installService() error {
 
 	s, err := m.OpenService(serviceName)
 	if err == nil {
-		s.Close()
-		return fmt.Errorf("service %s already exists", serviceName)
+		// Installed already (a reinstall, or an in-place update of the agent): keep the service if it
+		// runs this .exe, and make sure it starts with Windows.
+		defer s.Close()
+		cfg, err := s.Config()
+		if err != nil {
+			return err
+		}
+		if !samePath(cfg.BinaryPathName, exepath) {
+			return fmt.Errorf("service %s already exists for %s; uninstall it first", serviceName, cfg.BinaryPathName)
+		}
+		return ensureAutoStart(s)
 	}
 
 	s, err = m.CreateService(serviceName, exepath, mgr.Config{
-		DisplayName: "VAP Endpoint Security Agent",
-		Description: serviceDesc,
-		StartType:   mgr.StartAutomatic,
+		DisplayName:      "VAP Endpoint Security Agent",
+		Description:      serviceDesc,
+		StartType:        mgr.StartAutomatic,
+		DelayedAutoStart: true,
 	})
 	if err != nil {
 		return err
@@ -223,7 +258,7 @@ func installService() error {
 	defer s.Close()
 
 	_ = eventlog.Install(serviceName, exepath, false, eventlog.Error|eventlog.Warning|eventlog.Info)
-	return nil
+	return ensureAutoStart(s)
 }
 
 func removeService() error {
@@ -244,6 +279,7 @@ func removeService() error {
 		return err
 	}
 	_ = eventlog.Remove(serviceName)
+	removeStartTask()
 	return nil
 }
 
